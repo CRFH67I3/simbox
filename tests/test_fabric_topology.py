@@ -22,7 +22,6 @@ from simbox.fabric.drivers import (
     LinuxKvmVmDriver,
     LinuxX86SimDriver,
     MacNativeDriver,
-    MacTartVmDriver,
     PhysicalIosDriver,
     build_default_registry,
 )
@@ -397,6 +396,15 @@ def _make_manifest(
     )
 
 
+def _iphone_project(project_name: str, *names: str) -> SimboxProjectSpec:
+    return SimboxProjectSpec(
+        project_name=project_name,
+        devices=tuple(
+            DeviceSpec(name=name, platform="ios", preset="iphone-18-pro") for name in names
+        ),
+    )
+
+
 def _make_paths(tmp_path: Path) -> SimboxPaths:
     return SimboxPaths(home=tmp_path / "simbox-home")
 
@@ -412,20 +420,18 @@ class TestBuildDefaultRegistry:
             BackendKind.MAC_NATIVE,
             BackendKind.ANDROID,
             BackendKind.PHYSICAL_IOS,
-            BackendKind.MAC_TART_VM,
         )
         assert isinstance(registry.get(BackendKind.LINUX_X86SIM), LinuxX86SimDriver)
         assert isinstance(registry.get(BackendKind.LINUX_KVM_VM), LinuxKvmVmDriver)
         assert isinstance(registry.get(BackendKind.MAC_NATIVE), MacNativeDriver)
         assert isinstance(registry.get(BackendKind.ANDROID), AndroidDriver)
         assert isinstance(registry.get(BackendKind.PHYSICAL_IOS), PhysicalIosDriver)
-        assert isinstance(registry.get(BackendKind.MAC_TART_VM), MacTartVmDriver)
         for driver in registry.all_drivers():
             assert isinstance(driver, SimboxDriver)
 
     def test_default_paths_and_invalid_paths_rejected(self) -> None:
         registry = build_default_registry()
-        assert len(registry.backends()) == 6
+        assert len(registry.backends()) == 5
 
         with pytest.raises(FabricError, match="SimboxPaths"):
             build_default_registry("/not/a/simbox-paths")  # type: ignore[arg-type]
@@ -556,7 +562,7 @@ class TestCollectNodeManifests:
                 # Remote disabled node -> OFFLINE
                 NodeSpec(
                     name="old-mac",
-                    backend=BackendKind.MAC_TART_VM,
+                    backend=BackendKind.MAC_NATIVE,
                     endpoint="https://old-mac.internal:9443",
                     labels=("ci",),
                     enabled=False,
@@ -850,10 +856,7 @@ class TestApplyAndTeardownTopology:
         registry = DriverRegistry()
         registry.register(fake_driver)
 
-        spec = SimboxProjectSpec(
-            project_name="dry-run-app",
-            devices=(DeviceSpec(name="iphone18", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec = _iphone_project("dry-run-app", "iphone18")
 
         result = apply_topology(spec, paths=paths, registry=registry, dry_run=True)
         assert result.ok is True
@@ -942,10 +945,7 @@ class TestApplyAndTeardownTopology:
         )
         registry = DriverRegistry()
         registry.register(fake_driver)
-        spec = SimboxProjectSpec(
-            project_name="no-audit",
-            devices=(DeviceSpec(name="iphone18", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec = _iphone_project("no-audit", "iphone18")
 
         res = apply_topology(
             spec, paths=paths, registry=registry, dry_run=False, record_provenance=False
@@ -972,14 +972,7 @@ class TestApplyAndTeardownTopology:
         registry = DriverRegistry()
         registry.register(fake_driver)
 
-        spec = SimboxProjectSpec(
-            project_name="rollback-demo",
-            devices=(
-                DeviceSpec(name="dev1", platform="ios", preset="iphone-18-pro"),
-                DeviceSpec(name="dev2", platform="ios", preset="iphone-18-pro"),
-                DeviceSpec(name="dev3", platform="ios", preset="iphone-18-pro"),
-            ),
-        )
+        spec = _iphone_project("rollback-demo", "dev1", "dev2", "dev3")
 
         result = apply_topology(spec, paths=paths, registry=registry, dry_run=False)
         assert result.ok is False
@@ -1005,13 +998,7 @@ class TestApplyAndTeardownTopology:
         registry = DriverRegistry()
         registry.register(fake_driver)
 
-        spec = SimboxProjectSpec(
-            project_name="exception-rollback",
-            devices=(
-                DeviceSpec(name="dev1", platform="ios", preset="iphone-18-pro"),
-                DeviceSpec(name="dev2", platform="ios", preset="iphone-18-pro"),
-            ),
-        )
+        spec = _iphone_project("exception-rollback", "dev1", "dev2")
 
         result = apply_topology(spec, paths=paths, registry=registry, dry_run=False)
         assert result.ok is False
@@ -1029,13 +1016,7 @@ class TestApplyAndTeardownTopology:
         registry = DriverRegistry()
         registry.register(fake_driver)
 
-        spec = SimboxProjectSpec(
-            project_name="no-rollback",
-            devices=(
-                DeviceSpec(name="dev1", platform="ios", preset="iphone-18-pro"),
-                DeviceSpec(name="dev2", platform="ios", preset="iphone-18-pro"),
-            ),
-        )
+        spec = _iphone_project("no-rollback", "dev1", "dev2")
 
         result = apply_topology(
             spec,
@@ -1045,6 +1026,7 @@ class TestApplyAndTeardownTopology:
             rollback_on_error=False,
         )
         assert result.ok is False
+        assert all(step.action != "rollback-stop" for step in result.results)
         assert [args for name, args in fake_driver.calls if name == "stop_device"] == []
         state = load_topology_state(paths)
         proj = state["projects"]["no-rollback"]
@@ -1155,10 +1137,7 @@ class TestApplyAndTeardownTopology:
         registry = DriverRegistry()
         registry.register(fake_driver)
 
-        spec = SimboxProjectSpec(
-            project_name="symlink-lock-test",
-            devices=(DeviceSpec(name="iphone18", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec = _iphone_project("symlink-lock-test", "iphone18")
         res = apply_topology(spec, paths=paths, registry=registry, dry_run=False)
         assert res.ok is False
         assert any("symlink" in err.lower() for err in res.errors)
@@ -1205,10 +1184,7 @@ class TestApplyAndTeardownTopology:
         )
         registry = DriverRegistry()
         registry.register(spoofed_driver)
-        spec = SimboxProjectSpec(
-            project_name="mismatch-test",
-            devices=(DeviceSpec(name="iphone18", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec = _iphone_project("mismatch-test", "iphone18")
         res = apply_topology(spec, paths=paths, registry=registry, dry_run=False)
         assert res.ok is False
         assert any("node_id mismatch" in err for err in res.errors)
@@ -1229,14 +1205,8 @@ class TestApplyAndTeardownTopology:
         registry = DriverRegistry()
         registry.register(driver)
 
-        spec_a = SimboxProjectSpec(
-            project_name="proj-a",
-            devices=(DeviceSpec(name="app-a-phone", platform="ios", preset="iphone-18-pro"),),
-        )
-        spec_b = SimboxProjectSpec(
-            project_name="proj-b",
-            devices=(DeviceSpec(name="app-b-phone", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec_a = _iphone_project("proj-a", "app-a-phone")
+        spec_b = _iphone_project("proj-b", "app-b-phone")
 
         assert apply_topology(spec_a, paths=paths, registry=registry, dry_run=False).ok is True
         assert apply_topology(spec_b, paths=paths, registry=registry, dry_run=False).ok is True
@@ -1259,20 +1229,14 @@ class TestApplyAndTeardownTopology:
         assert state_after_a["projects"]["proj-b"]["devices"][0]["device_id"] == "UDID-APP-B"
 
         # Project A trying to tear down Project B's device name must be refused!
-        conflicting_a = SimboxProjectSpec(
-            project_name="proj-a",
-            devices=(DeviceSpec(name="app-b-phone", platform="ios", preset="iphone-18-pro"),),
-        )
+        conflicting_a = _iphone_project("proj-a", "app-b-phone")
         driver.calls.clear()
         with pytest.raises(FabricError, match="owned by project 'proj-b'"):
             teardown_topology(conflicting_a, paths=paths, registry=registry, dry_run=False)
         assert [args for name, args in driver.calls if name == "stop_device"] == []
 
         # Unowned project teardown without persisted state must be refused!
-        ghost_spec = SimboxProjectSpec(
-            project_name="ghost-proj",
-            devices=(DeviceSpec(name="ghost-phone", platform="ios", preset="iphone-18-pro"),),
-        )
+        ghost_spec = _iphone_project("ghost-proj", "ghost-phone")
         with pytest.raises(FabricError, match="no persisted active devices"):
             teardown_topology(ghost_spec, paths=paths, registry=registry, dry_run=False)
 
@@ -1314,10 +1278,7 @@ class TestApplyAndTeardownTopology:
         }
         state_file.write_text(json.dumps(remote_state), encoding="utf-8")
 
-        spec = SimboxProjectSpec(
-            project_name="remote-proj",
-            devices=(DeviceSpec(name="iphone18", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec = _iphone_project("remote-proj", "iphone18")
         with pytest.raises(FabricError, match="no local driver is bound"):
             teardown_topology(spec, paths=paths, registry=registry, dry_run=False)
         assert [c for c in driver.calls if c[0] == "stop_device"] == []
@@ -1359,14 +1320,7 @@ class TestApplyAndTeardownTopology:
         registry = DriverRegistry()
         registry.register(driver)
 
-        spec = SimboxProjectSpec(
-            project_name="precise-rollback",
-            devices=(
-                DeviceSpec(name="dev1", platform="ios", preset="iphone-18-pro"),
-                DeviceSpec(name="dev2", platform="ios", preset="iphone-18-pro"),
-                DeviceSpec(name="dev3", platform="ios", preset="iphone-18-pro"),
-            ),
-        )
+        spec = _iphone_project("precise-rollback", "dev1", "dev2", "dev3")
 
         res = apply_topology(spec, paths=paths, registry=registry, dry_run=False)
         assert res.ok is False
@@ -1393,12 +1347,9 @@ class TestApplyAndTeardownTopology:
         def _boom(*_args: Any, **_kwargs: Any) -> None:
             raise OSError("simulated disk full")
 
-        monkeypatch.setattr("simbox.fabric.topology.atomic_write_json", _boom)
+        monkeypatch.setattr("simbox.fabric.topology.atomic_write_bytes", _boom)
 
-        spec = SimboxProjectSpec(
-            project_name="persist-fail",
-            devices=(DeviceSpec(name="dev1", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec = _iphone_project("persist-fail", "dev1")
         res = apply_topology(
             spec, paths=paths, registry=registry, dry_run=False, record_provenance=False
         )
@@ -1428,10 +1379,7 @@ class TestApplyAndTeardownTopology:
 
         monkeypatch.setattr("simbox.fabric.topology.append_provenance_audit", _audit_boom)
 
-        spec = SimboxProjectSpec(
-            project_name="audit-fail",
-            devices=(DeviceSpec(name="dev1", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec = _iphone_project("audit-fail", "dev1")
         res = apply_topology(spec, paths=paths, registry=registry, dry_run=False)
         assert res.ok is False
         assert any("audit failure" in err for err in res.errors)
@@ -1457,14 +1405,8 @@ class TestApplyAndTeardownTopology:
         reg_b = DriverRegistry()
         reg_b.register(driver_b)
 
-        spec_a = SimboxProjectSpec(
-            project_name="concurrent-a",
-            devices=(DeviceSpec(name="dev-a", platform="ios", preset="iphone-18-pro"),),
-        )
-        spec_b = SimboxProjectSpec(
-            project_name="concurrent-b",
-            devices=(DeviceSpec(name="dev-b", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec_a = _iphone_project("concurrent-a", "dev-a")
+        spec_b = _iphone_project("concurrent-b", "dev-b")
 
         start_barrier = threading.Barrier(2, timeout=5.0)
         outcomes: list[bool] = []
@@ -1754,10 +1696,7 @@ class TestLoadTopologyState:
         )
         registry = DriverRegistry()
         registry.register(driver)
-        new_spec = SimboxProjectSpec(
-            project_name="modern-proj",
-            devices=(DeviceSpec(name="modern-phone", platform="ios", preset="iphone-18-pro"),),
-        )
+        new_spec = _iphone_project("modern-proj", "modern-phone")
         res = apply_topology(
             new_spec, paths=paths, registry=registry, dry_run=False, record_provenance=False
         )
@@ -1786,10 +1725,7 @@ class TestRound2RegressionFixes:
         registry = DriverRegistry()
         registry.register(offline_local)
 
-        spec = SimboxProjectSpec(
-            project_name="collision-app",
-            devices=(DeviceSpec(name="iphone18", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec = _iphone_project("collision-app", "iphone18")
 
         # 1. Ready remote manifest sharing offline local driver's (node_id, backend)
         remote_colliding = _make_manifest(
@@ -1900,13 +1836,7 @@ class TestRound2RegressionFixes:
         registry = DriverRegistry()
         registry.register(driver)
 
-        spec_xy = SimboxProjectSpec(
-            project_name="reapply-proj",
-            devices=(
-                DeviceSpec(name="dev-x", platform="ios", preset="iphone-18-pro"),
-                DeviceSpec(name="dev-y", platform="ios", preset="iphone-18-pro"),
-            ),
-        )
+        spec_xy = _iphone_project("reapply-proj", "dev-x", "dev-y")
         assert (
             apply_topology(
                 spec_xy, paths=paths, registry=registry, dry_run=False, record_provenance=False
@@ -1915,10 +1845,7 @@ class TestRound2RegressionFixes:
         )
 
         # Reapply only [dev-x] -> dev-y MUST remain in persisted ownership!
-        spec_x = SimboxProjectSpec(
-            project_name="reapply-proj",
-            devices=(DeviceSpec(name="dev-x", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec_x = _iphone_project("reapply-proj", "dev-x")
         assert (
             apply_topology(
                 spec_x, paths=paths, registry=registry, dry_run=False, record_provenance=False
@@ -1937,13 +1864,7 @@ class TestRound2RegressionFixes:
         )
         failing_reg = DriverRegistry()
         failing_reg.register(failing_driver)
-        spec_xz = SimboxProjectSpec(
-            project_name="reapply-proj",
-            devices=(
-                DeviceSpec(name="dev-x", platform="ios", preset="iphone-18-pro"),
-                DeviceSpec(name="dev-z", platform="ios", preset="iphone-18-pro"),
-            ),
-        )
+        spec_xz = _iphone_project("reapply-proj", "dev-x", "dev-z")
         degraded_res = apply_topology(
             spec_xz,
             paths=paths,
@@ -1991,10 +1912,7 @@ class TestRound2RegressionFixes:
         registry = DriverRegistry()
         registry.register(driver)
 
-        spec_a = SimboxProjectSpec(
-            project_name="proj-a",
-            devices=(DeviceSpec(name="phone-a", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec_a = _iphone_project("proj-a", "phone-a")
         assert (
             apply_topology(
                 spec_a, paths=paths, registry=registry, dry_run=False, record_provenance=False
@@ -2004,10 +1922,7 @@ class TestRound2RegressionFixes:
 
         # 1. Upfront rejection when Project B claims the same device_name on same (node, backend)
         driver.calls.clear()
-        spec_b_same_name = SimboxProjectSpec(
-            project_name="proj-b",
-            devices=(DeviceSpec(name="phone-a", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec_b_same_name = _iphone_project("proj-b", "phone-a")
         with pytest.raises(FabricError, match="already owned by project 'proj-a'"):
             apply_topology(
                 spec_b_same_name,
@@ -2022,13 +1937,7 @@ class TestRound2RegressionFixes:
         # physical UDID owned by Project A -> MUST reject BEFORE boot_device AND roll back
         # earlier devices started in Project B's run!
         driver.calls.clear()
-        spec_b_alias = SimboxProjectSpec(
-            project_name="proj-b",
-            devices=(
-                DeviceSpec(name="phone-b-own", platform="ios", preset="iphone-18-pro"),
-                DeviceSpec(name="phone-b-alias", platform="ios", preset="iphone-18-pro"),
-            ),
-        )
+        spec_b_alias = _iphone_project("proj-b", "phone-b-own", "phone-b-alias")
         with pytest.raises(FabricError, match="already owned by project 'proj-a'"):
             apply_topology(
                 spec_b_alias,
@@ -2075,10 +1984,7 @@ class TestRound2RegressionFixes:
         registry = DriverRegistry()
         registry.register(driver)
 
-        spec = SimboxProjectSpec(
-            project_name="partial-boot-proj",
-            devices=(DeviceSpec(name="iphone18", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec = _iphone_project("partial-boot-proj", "iphone18")
         res = apply_topology(
             spec, paths=paths, registry=registry, dry_run=False, record_provenance=False
         )
@@ -2145,13 +2051,7 @@ class TestRound2RegressionFixes:
         registry = DriverRegistry()
         registry.register(driver)
 
-        spec = SimboxProjectSpec(
-            project_name="kb-interrupt-proj",
-            devices=(
-                DeviceSpec(name="dev1", platform="ios", preset="iphone-18-pro"),
-                DeviceSpec(name="dev2", platform="ios", preset="iphone-18-pro"),
-            ),
-        )
+        spec = _iphone_project("kb-interrupt-proj", "dev1", "dev2")
 
         with pytest.raises(KeyboardInterrupt, match="simulated ctrl-c"):
             apply_topology(
@@ -2202,7 +2102,7 @@ class TestRound2RegressionFixes:
         def _boom(*_args: Any, **_kwargs: Any) -> None:
             raise OSError("disk full during interrupt cleanup")
 
-        monkeypatch.setattr("simbox.fabric.topology.atomic_write_json", _boom)
+        monkeypatch.setattr("simbox.fabric.topology.atomic_write_bytes", _boom)
         with pytest.raises(KeyboardInterrupt, match="ctrl-c with stop failure"):
             apply_topology(
                 spec,
@@ -2295,10 +2195,7 @@ class TestRound2RegressionFixes:
         )
         mismatch_reg = DriverRegistry()
         mismatch_reg.register(mismatch_driver)
-        single_spec = SimboxProjectSpec(
-            project_name="mac-mismatch",
-            devices=(DeviceSpec(name="iphone18", platform="ios", preset="iphone-18-pro"),),
-        )
+        single_spec = _iphone_project("mac-mismatch", "iphone18")
         mismatch_res = apply_topology(
             single_spec,
             paths=_make_paths(tmp_path / "mismatch"),
@@ -2417,13 +2314,7 @@ class TestRound2RegressionFixes:
         registry = DriverRegistry()
         registry.register(driver)
 
-        spec = SimboxProjectSpec(
-            project_name="partial-audit",
-            devices=(
-                DeviceSpec(name="dev1", platform="ios", preset="iphone-18-pro"),
-                DeviceSpec(name="dev2", platform="ios", preset="iphone-18-pro"),
-            ),
-        )
+        spec = _iphone_project("partial-audit", "dev1", "dev2")
 
         # Case 1: rollback_on_error=False; call #1 (dev1) succeeds, calls #2+ (dev2) fail.
         calls_seen: list[str] = []
@@ -2504,10 +2395,7 @@ class TestRound3RegressionFixes:
         )
         registry = DriverRegistry()
         registry.register(driver)
-        spec = SimboxProjectSpec(
-            project_name="inflight",
-            devices=(DeviceSpec("phone", "ios", "iphone-18-pro"),),
-        )
+        spec = _iphone_project("inflight", "phone")
         with pytest.raises(KeyboardInterrupt, match="before dispatch"):
             apply_topology(
                 spec, paths=paths, registry=registry, dry_run=False, record_provenance=False
@@ -2542,10 +2430,7 @@ class TestRound3RegressionFixes:
         )
         reg_ok = DriverRegistry()
         reg_ok.register(driver_ok)
-        spec = SimboxProjectSpec(
-            project_name="inflight-kb",
-            devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec = _iphone_project("inflight-kb", "phone")
         with pytest.raises(KeyboardInterrupt, match="ctrl-c mid-boot"):
             apply_topology(
                 spec, paths=paths_ok, registry=reg_ok, dry_run=False, record_provenance=False
@@ -2653,10 +2538,7 @@ class TestRound3RegressionFixes:
         )
         reg_initial = DriverRegistry()
         reg_initial.register(driver_initial)
-        spec_phone = SimboxProjectSpec(
-            project_name="rebind-proj",
-            devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec_phone = _iphone_project("rebind-proj", "phone")
         assert (
             apply_topology(
                 spec_phone,
@@ -2687,13 +2569,7 @@ class TestRound3RegressionFixes:
         )
         reg_ensure_rebind = DriverRegistry()
         reg_ensure_rebind.register(driver_ensure_rebind)
-        spec_with_helper = SimboxProjectSpec(
-            project_name="rebind-proj",
-            devices=(
-                DeviceSpec(name="helper", platform="ios", preset="iphone-18-pro"),
-                DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),
-            ),
-        )
+        spec_with_helper = _iphone_project("rebind-proj", "helper", "phone")
         with pytest.raises(FabricError, match="conflicts with active owned device"):
             apply_topology(
                 spec_with_helper,
@@ -2793,13 +2669,7 @@ class TestRound3RegressionFixes:
         registry = DriverRegistry()
         registry.register(driver)
 
-        spec_a = SimboxProjectSpec(
-            project_name="proj-a",
-            devices=(
-                DeviceSpec(name="proj-a-phone", platform="ios", preset="iphone-18-pro"),
-                DeviceSpec(name="proj-a-devid", platform="ios", preset="iphone-18-pro"),
-            ),
-        )
+        spec_a = _iphone_project("proj-a", "proj-a-phone", "proj-a-devid")
         assert (
             apply_topology(
                 spec_a, paths=paths, registry=registry, dry_run=False, record_provenance=False
@@ -2809,10 +2679,7 @@ class TestRound3RegressionFixes:
 
         # 1. Cross-project conflict via differently cased UUID in data["udid"] rejected before boot
         driver.calls.clear()
-        spec_b_upper = SimboxProjectSpec(
-            project_name="proj-b",
-            devices=(DeviceSpec(name="proj-b-upper-udid", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec_b_upper = _iphone_project("proj-b", "proj-b-upper-udid")
         with pytest.raises(FabricError, match="already owned by project 'proj-a'"):
             apply_topology(
                 spec_b_upper, paths=paths, registry=registry, dry_run=False, record_provenance=False
@@ -2821,12 +2688,7 @@ class TestRound3RegressionFixes:
 
         # 2. Cross-project conflict via data["device_id"] (and different UUID case) rejected
         driver.calls.clear()
-        spec_b_devid = SimboxProjectSpec(
-            project_name="proj-b",
-            devices=(
-                DeviceSpec(name="proj-b-lower-devid", platform="ios", preset="iphone-18-pro"),
-            ),
-        )
+        spec_b_devid = _iphone_project("proj-b", "proj-b-lower-devid")
         with pytest.raises(FabricError, match="already owned by project 'proj-a'"):
             apply_topology(
                 spec_b_devid, paths=paths, registry=registry, dry_run=False, record_provenance=False
@@ -2835,10 +2697,7 @@ class TestRound3RegressionFixes:
 
         # 3. Disagreeing data["udid"] and data["device_id"] rejected as identity mismatch
         driver.calls.clear()
-        spec_b_disagree = SimboxProjectSpec(
-            project_name="proj-b",
-            devices=(DeviceSpec(name="proj-b-disagree", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec_b_disagree = _iphone_project("proj-b", "proj-b-disagree")
         disagree_res = apply_topology(
             spec_b_disagree, paths=paths, registry=registry, dry_run=False, record_provenance=False
         )
@@ -2893,10 +2752,7 @@ class TestRound3RegressionFixes:
         )
         reg_a = DriverRegistry()
         reg_a.register(driver_a)
-        spec_a = SimboxProjectSpec(
-            project_name="proj-owner",
-            devices=(DeviceSpec(name="a-phone", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec_a = _iphone_project("proj-owner", "a-phone")
         assert (
             apply_topology(
                 spec_a, paths=paths, registry=reg_a, dry_run=False, record_provenance=False
@@ -2923,13 +2779,7 @@ class TestRound3RegressionFixes:
         )
         reg_b = DriverRegistry()
         reg_b.register(driver_b)
-        spec_b = SimboxProjectSpec(
-            project_name="proj-late-conflict",
-            devices=(
-                DeviceSpec(name="b-own", platform="ios", preset="iphone-18-pro"),
-                DeviceSpec(name="b-late", platform="ios", preset="iphone-18-pro"),
-            ),
-        )
+        spec_b = _iphone_project("proj-late-conflict", "b-own", "b-late")
         with pytest.raises(FabricError, match="already owned by project 'proj-owner'"):
             apply_topology(
                 spec_b, paths=paths, registry=reg_b, dry_run=False, record_provenance=False
@@ -2947,10 +2797,7 @@ class TestRound3RegressionFixes:
     ) -> None:
         udid_a = "AAAAAAAA-1111-1111-1111-111111111111"
         udid_b = "BBBBBBBB-2222-2222-2222-222222222222"
-        spec = SimboxProjectSpec(
-            project_name="mismatch-proj",
-            devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec = _iphone_project("mismatch-proj", "phone")
 
         # 1. ensure returns A, boot starts unowned B -> rolls back B cleanly!
         paths_rb = _make_paths(tmp_path / "rb-ok")
@@ -3011,10 +2858,7 @@ class TestRound3RegressionFixes:
         )
         reg_owner = DriverRegistry()
         reg_owner.register(driver_owner)
-        owner_spec = SimboxProjectSpec(
-            project_name="owner-proj",
-            devices=(DeviceSpec(name="other-phone", platform="ios", preset="iphone-18-pro"),),
-        )
+        owner_spec = _iphone_project("owner-proj", "other-phone")
         assert (
             apply_topology(
                 owner_spec,
@@ -3055,7 +2899,7 @@ class TestRound3RegressionFixes:
     def test_transient_state_write_failure_still_persists_degraded_state_after_failed_rollback(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from simbox.core.fs import atomic_write_json as real_atomic_write_json
+        from simbox.core.fs import atomic_write_bytes as real_atomic_write_bytes
 
         paths = _make_paths(tmp_path)
         udid = "99999999-1111-2222-3333-444444444444"
@@ -3071,19 +2915,16 @@ class TestRound3RegressionFixes:
 
         write_attempts = 0
 
-        def _transient_fail_write(path: Path, payload: Any, **kwargs: Any) -> None:
+        def _transient_fail_write(path: Path, payload: bytes, **kwargs: Any) -> None:
             nonlocal write_attempts
             write_attempts += 1
             if write_attempts == 1:
                 raise OSError("simulated transient write failure")
-            real_atomic_write_json(path, payload, **kwargs)
+            real_atomic_write_bytes(path, payload, **kwargs)
 
-        monkeypatch.setattr("simbox.fabric.topology.atomic_write_json", _transient_fail_write)
+        monkeypatch.setattr("simbox.fabric.topology.atomic_write_bytes", _transient_fail_write)
 
-        spec = SimboxProjectSpec(
-            project_name="transient-write-proj",
-            devices=(DeviceSpec(name="dev1", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec = _iphone_project("transient-write-proj", "dev1")
         res = apply_topology(
             spec, paths=paths, registry=registry, dry_run=False, record_provenance=False
         )
@@ -3109,13 +2950,7 @@ class TestRound3RegressionFixes:
         registry = DriverRegistry()
         registry.register(driver)
 
-        spec = SimboxProjectSpec(
-            project_name="fsync-retry-proj",
-            devices=(
-                DeviceSpec(name="dev1", platform="ios", preset="iphone-18-pro"),
-                DeviceSpec(name="dev2", platform="ios", preset="iphone-18-pro"),
-            ),
-        )
+        spec = _iphone_project("fsync-retry-proj", "dev1", "dev2")
 
         real_fsync = os.fsync
         fsync_calls = 0
@@ -3179,10 +3014,7 @@ class TestRound4RegressionFixes:
                 return super().boot_device(device_name, preset=preset, dry_run=dry_run)
 
         udid = "11111111-AAAA-BBBB-CCCC-111111111111"
-        spec = SimboxProjectSpec(
-            project_name="race-proj",
-            devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec = _iphone_project("race-proj", "phone")
 
         # 1. Forward race: ensure_device sees Shutdown, external process boots simulator,
         # boot_device sees already-Booted (did_transition=False) and gets KeyboardInterrupt
@@ -3330,13 +3162,7 @@ class TestRound4RegressionFixes:
         )
         stale_true_reg = DriverRegistry()
         stale_true_reg.register(stale_true_driver)
-        two_dev_spec = SimboxProjectSpec(
-            project_name="stale-trans-proj",
-            devices=(
-                DeviceSpec(name="dev1", platform="ios", preset="iphone-18-pro"),
-                DeviceSpec(name="dev2", platform="ios", preset="iphone-18-pro"),
-            ),
-        )
+        two_dev_spec = _iphone_project("stale-trans-proj", "dev1", "dev2")
         with pytest.raises(KeyboardInterrupt, match="ctrl-c on dev2"):
             apply_topology(
                 two_dev_spec,
@@ -3415,10 +3241,7 @@ class TestRound4RegressionFixes:
         udid_a = "AAAAAAAA-1111-2222-3333-444444444444"
         udid_b = "BBBBBBBB-5555-6666-7777-888888888888"
 
-        spec = SimboxProjectSpec(
-            project_name="rebind-retain-proj",
-            devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec = _iphone_project("rebind-retain-proj", "phone")
 
         # Initial apply: project owns phone -> UDID-A.
         init_driver = _FakeDriver(
@@ -3510,10 +3333,7 @@ class TestRound4RegressionFixes:
         )
         other_reg = DriverRegistry()
         other_reg.register(other_driver)
-        other_spec = SimboxProjectSpec(
-            project_name="other-proj",
-            devices=(DeviceSpec(name="other-phone", platform="ios", preset="iphone-18-pro"),),
-        )
+        other_spec = _iphone_project("other-proj", "other-phone")
         with pytest.raises(FabricError, match="already owned by project 'rebind-retain-proj'"):
             apply_topology(
                 other_spec,
@@ -3593,10 +3413,7 @@ class TestRound4RegressionFixes:
         )
         single_reg = DriverRegistry()
         single_reg.register(single_driver)
-        single_spec = SimboxProjectSpec(
-            project_name="contradictory-single",
-            devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),),
-        )
+        single_spec = _iphone_project("contradictory-single", "phone")
         single_res = apply_topology(
             single_spec,
             paths=paths_single,
@@ -3633,13 +3450,7 @@ class TestRound4RegressionFixes:
         )
         multi_reg = DriverRegistry()
         multi_reg.register(multi_driver)
-        multi_spec = SimboxProjectSpec(
-            project_name="contradictory-multi",
-            devices=(
-                DeviceSpec(name="dev1", platform="ios", preset="iphone-18-pro"),
-                DeviceSpec(name="dev2", platform="ios", preset="iphone-18-pro"),
-            ),
-        )
+        multi_spec = _iphone_project("contradictory-multi", "dev1", "dev2")
         multi_res = apply_topology(
             multi_spec,
             paths=paths_multi,
@@ -3657,9 +3468,9 @@ class TestRound4RegressionFixes:
     def test_keyboard_interrupt_after_state_replace_rewrites_state_removing_rolled_back_devices(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from simbox.core.fs import atomic_write_json as real_atomic_write_json
+        from simbox.core.fs import atomic_write_bytes as real_atomic_write_bytes
 
-        # 1. Fresh project: atomic_write_json completes replacement on disk, then raises
+        # 1. Fresh project: atomic_write_bytes completes replacement on disk, then raises
         # KeyboardInterrupt -> rollback stops newly started device AND rewrites
         # topology-state.json so the stopped device is NOT left as stale active ownership!
         paths_fresh = _make_paths(tmp_path / "fresh-pub-kb")
@@ -3675,21 +3486,18 @@ class TestRound4RegressionFixes:
 
         fresh_writes = 0
 
-        def _interrupt_after_first_replace(path: Path, payload: Any, **kwargs: Any) -> None:
+        def _interrupt_after_first_replace(path: Path, payload: bytes, **kwargs: Any) -> None:
             nonlocal fresh_writes
             fresh_writes += 1
-            real_atomic_write_json(path, payload, **kwargs)
+            real_atomic_write_bytes(path, payload, **kwargs)
             if fresh_writes == 1:
                 raise KeyboardInterrupt("ctrl-c immediately after atomic replace")
 
         monkeypatch.setattr(
-            "simbox.fabric.topology.atomic_write_json", _interrupt_after_first_replace
+            "simbox.fabric.topology.atomic_write_bytes", _interrupt_after_first_replace
         )
 
-        spec_fresh = SimboxProjectSpec(
-            project_name="fresh-pub-proj",
-            devices=(DeviceSpec(name="dev1", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec_fresh = _iphone_project("fresh-pub-proj", "dev1")
         with pytest.raises(KeyboardInterrupt, match="immediately after atomic replace"):
             apply_topology(
                 spec_fresh,
@@ -3707,7 +3515,7 @@ class TestRound4RegressionFixes:
 
         # 2. Existing project + unrelated project: KeyboardInterrupt immediately after
         # atomic replacement rolls back newly added dev2 and restores prior active ownership!
-        monkeypatch.setattr("simbox.fabric.topology.atomic_write_json", real_atomic_write_json)
+        monkeypatch.setattr("simbox.fabric.topology.atomic_write_bytes", real_atomic_write_bytes)
         paths_prior = _make_paths(tmp_path / "prior-pub-kb")
         udid_other = "66666666-1111-2222-3333-444444444444"
         udid_prior = "77777777-1111-2222-3333-444444444444"
@@ -3726,14 +3534,8 @@ class TestRound4RegressionFixes:
         )
         seed_reg = DriverRegistry()
         seed_reg.register(seed_driver)
-        other_spec = SimboxProjectSpec(
-            project_name="unrelated-proj",
-            devices=(DeviceSpec(name="other-dev", platform="ios", preset="iphone-18-pro"),),
-        )
-        prior_spec = SimboxProjectSpec(
-            project_name="reapply-pub-proj",
-            devices=(DeviceSpec(name="dev1", platform="ios", preset="iphone-18-pro"),),
-        )
+        other_spec = _iphone_project("unrelated-proj", "other-dev")
+        prior_spec = _iphone_project("reapply-pub-proj", "dev1")
         assert (
             apply_topology(
                 other_spec,
@@ -3769,24 +3571,18 @@ class TestRound4RegressionFixes:
         )
         reapply_reg = DriverRegistry()
         reapply_reg.register(reapply_driver)
-        expanded_spec = SimboxProjectSpec(
-            project_name="reapply-pub-proj",
-            devices=(
-                DeviceSpec(name="dev1", platform="ios", preset="iphone-18-pro"),
-                DeviceSpec(name="dev2", platform="ios", preset="iphone-18-pro"),
-            ),
-        )
+        expanded_spec = _iphone_project("reapply-pub-proj", "dev1", "dev2")
 
         prior_writes = 0
 
-        def _interrupt_prior_replace(path: Path, payload: Any, **kwargs: Any) -> None:
+        def _interrupt_prior_replace(path: Path, payload: bytes, **kwargs: Any) -> None:
             nonlocal prior_writes
             prior_writes += 1
-            real_atomic_write_json(path, payload, **kwargs)
+            real_atomic_write_bytes(path, payload, **kwargs)
             if prior_writes == 1:
                 raise KeyboardInterrupt("ctrl-c after reapply replace")
 
-        monkeypatch.setattr("simbox.fabric.topology.atomic_write_json", _interrupt_prior_replace)
+        monkeypatch.setattr("simbox.fabric.topology.atomic_write_bytes", _interrupt_prior_replace)
         with pytest.raises(KeyboardInterrupt, match="after reapply replace"):
             apply_topology(
                 expanded_spec,
@@ -3849,7 +3645,7 @@ class TestRound9RegressionFixes:
             nonlocal injected
             if event == "line" and not injected:
                 src_line = linecache.getline(frame.f_code.co_filename, frame.f_lineno)
-                if "driver.boot_device(" in src_line:
+                if "boot_res = boot()" in src_line:
                     injected = True
                     raise KeyboardInterrupt("simulated ctrl-c right before driver.boot_device")
             return _local_trace
@@ -3891,6 +3687,49 @@ class TestRound9RegressionFixes:
             "cleanup_attempted": False,
             "cleanup_succeeded": None,
         }
+
+    def test_apply_topology_interrupt_as_boot_returns_still_stops_the_started_device(
+        self, tmp_path: Path
+    ) -> None:
+        driver = _FakeDriver(
+            BackendKind.LINUX_KVM_VM,
+            HardwareProvenance.LINUX_EMULATED,
+            supported_runtimes=("macos26-x64",),
+            ensure_data_by_device={"vm": {"state": "paused"}},
+            boot_data_by_device={"vm": {"did_transition": True, "prior_state": "paused"}},
+        )
+        registry = DriverRegistry()
+        registry.register(driver)
+        spec = SimboxProjectSpec(
+            project_name="boot-return",
+            devices=(DeviceSpec(name="vm", platform="macos", preset="macos26-x64"),),
+        )
+        boot_code = _FakeDriver.boot_device.__code__
+        booted = injected = False
+
+        def _trace(frame: Any, event: str, _arg: Any) -> Any:
+            nonlocal booted, injected
+            if frame.f_code is boot_code:
+                booted = booted or event == "return"
+            elif booted and not injected and frame.f_code.co_filename == topology_mod.__file__:
+                injected = True
+                raise KeyboardInterrupt("simulated ctrl-c as boot_device returns")
+            return _trace
+
+        prev_trace = sys.gettrace()
+        sys.settrace(_trace)
+        try:
+            with pytest.raises(KeyboardInterrupt, match="as boot_device returns"):
+                apply_topology(
+                    spec,
+                    paths=_make_paths(tmp_path),
+                    registry=registry,
+                    record_provenance=False,
+                )
+        finally:
+            sys.settrace(prev_trace)
+
+        assert [args for name, args in driver.calls if name == "stop_device"] == [("vm", False)]
 
 
 class TestRound10RegressionFixes:
@@ -3952,7 +3791,7 @@ class TestRound10RegressionFixes:
         [
             "results.append(boot_res)",
             "_node_id_mismatch_error(",
-            "_extract_result_udid(",
+            "_extract_scoped_boot_udid(",
             "_should_rollback_boot_result(",
         ],
     )
@@ -4017,7 +3856,7 @@ class TestRound10RegressionFixes:
         [
             "results.append(boot_res)",
             "_node_id_mismatch_error(",
-            "_extract_result_udid(",
+            "_extract_scoped_boot_udid(",
             "_should_rollback_boot_result(",
         ],
     )
@@ -4393,14 +4232,14 @@ class TestCodeRabbitTopologyFixes:
         initial_bytes = state_path.read_bytes()
 
         write_calls = 0
-        real_atomic_write_json = topology_mod.atomic_write_json
+        real_atomic_write_bytes = topology_mod.atomic_write_bytes
 
-        def _spy_write(path: Path, payload: Any, **kwargs: Any) -> None:
+        def _spy_write(path: Path, payload: bytes, **kwargs: Any) -> None:
             nonlocal write_calls
             write_calls += 1
-            real_atomic_write_json(path, payload, **kwargs)
+            real_atomic_write_bytes(path, payload, **kwargs)
 
-        monkeypatch.setattr(topology_mod, "atomic_write_json", _spy_write)
+        monkeypatch.setattr(topology_mod, "atomic_write_bytes", _spy_write)
         monkeypatch.setattr(topology_mod, "MAX_TOPOLOGY_STATE_BYTES", 128)
 
         oversized_payload = {
@@ -4425,10 +4264,7 @@ class TestCodeRabbitTopologyFixes:
         )
         registry = DriverRegistry()
         registry.register(driver)
-        spec = SimboxProjectSpec(
-            project_name="size-overflow-proj",
-            devices=(DeviceSpec(name="dev1", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec = _iphone_project("size-overflow-proj", "dev1")
         res = apply_topology(
             spec,
             paths=paths,
@@ -4469,10 +4305,7 @@ class TestCodeRabbitTopologyFixes:
         )
         registry = DriverRegistry()
         registry.register(driver)
-        spec = SimboxProjectSpec(
-            project_name="interrupted",
-            devices=tuple(DeviceSpec(name, "ios", "iphone-18-pro") for name in ("first", "second")),
-        )
+        spec = _iphone_project("interrupted", "first", "second")
         rollback = topology_mod._rollback_and_persist_apply_state
         calls = 0
 
@@ -4549,10 +4382,7 @@ class TestCodeRabbitTopologyFixes:
         )
         seed_reg = DriverRegistry()
         seed_reg.register(seed_driver)
-        other_spec = SimboxProjectSpec(
-            project_name="other-proj",
-            devices=(DeviceSpec(name="other-phone", platform="ios", preset="iphone-18-pro"),),
-        )
+        other_spec = _iphone_project("other-proj", "other-phone")
         assert (
             apply_topology(
                 other_spec,
@@ -4586,14 +4416,7 @@ class TestCodeRabbitTopologyFixes:
         )
         reg_a = DriverRegistry()
         reg_a.register(driver_a)
-        spec_a = SimboxProjectSpec(
-            project_name="double-kb-proj",
-            devices=(
-                DeviceSpec(name="dev1", platform="ios", preset="iphone-18-pro"),
-                DeviceSpec(name="dev2", platform="ios", preset="iphone-18-pro"),
-                DeviceSpec(name="dev3", platform="ios", preset="iphone-18-pro"),
-            ),
-        )
+        spec_a = _iphone_project("double-kb-proj", "dev1", "dev2", "dev3")
         with pytest.raises(KeyboardInterrupt, match=f"second ctrl-c stopping {u2}"):
             apply_topology(
                 spec_a,
@@ -4662,14 +4485,8 @@ class TestCodeRabbitTopologyFixes:
         registry = DriverRegistry()
         registry.register(driver)
 
-        spec_a = SimboxProjectSpec(
-            project_name="proj-a",
-            devices=(DeviceSpec(name="app-a-phone", platform="ios", preset="iphone-18-pro"),),
-        )
-        spec_b = SimboxProjectSpec(
-            project_name="proj-b",
-            devices=(DeviceSpec(name="app-b-phone", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec_a = _iphone_project("proj-a", "app-a-phone")
+        spec_b = _iphone_project("proj-b", "app-b-phone")
         assert (
             apply_topology(
                 spec_a, paths=paths, registry=registry, dry_run=False, record_provenance=False
@@ -4685,13 +4502,7 @@ class TestCodeRabbitTopologyFixes:
 
         # Edited simbox.toml for proj-a mentions proj-b's device name 'app-b-phone', yet proj-a
         # still owns UDID-A -> teardown must stop ONLY proj-a's persisted UDID-A!
-        edited_spec_a = SimboxProjectSpec(
-            project_name="proj-a",
-            devices=(
-                DeviceSpec(name="app-a-phone", platform="ios", preset="iphone-18-pro"),
-                DeviceSpec(name="app-b-phone", platform="ios", preset="iphone-18-pro"),
-            ),
-        )
+        edited_spec_a = _iphone_project("proj-a", "app-a-phone", "app-b-phone")
         driver.calls.clear()
         down_res = teardown_topology(edited_spec_a, paths=paths, registry=registry, dry_run=False)
         assert down_res.ok is True
@@ -5230,10 +5041,7 @@ class TestAstraReviewFixes:
         registry = DriverRegistry()
         registry.register(driver)
 
-        enabled_spec = SimboxProjectSpec(
-            project_name="disabled-down",
-            devices=(DeviceSpec(name="iphone18", platform="ios", preset="iphone-18-pro"),),
-        )
+        enabled_spec = _iphone_project("disabled-down", "iphone18")
         up_res = apply_topology(
             enabled_spec, paths=paths, registry=registry, record_provenance=False
         )
@@ -5410,10 +5218,7 @@ class TestAstraReviewFixes:
             runtimes=("iOS 27.2",),
             labels=("local",),
         )
-        spec = SimboxProjectSpec(
-            project_name="host-os-mismatch",
-            devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec = _iphone_project("host-os-mismatch", "phone")
         with pytest.raises(FabricError, match="collides with local driver identity"):
             apply_topology(
                 spec,
@@ -5592,7 +5397,7 @@ class TestAstraReviewFixes:
         def _fail_write(*_args: object, **_kwargs: object) -> None:
             raise OSError("ENOSPC persisting teardown state")
 
-        monkeypatch.setattr(topo_mod, "atomic_write_json", _fail_write)
+        monkeypatch.setattr(topo_mod, "atomic_write_bytes", _fail_write)
         down_res = teardown_topology(
             spec,
             paths=paths,
@@ -5609,125 +5414,19 @@ class TestAstraReviewFixes:
         assert by_device["sim-phone"].ok is True
         assert by_device["sim-phone"].action == "stop-device"
 
-    def test_fresh_tart_host_routes_and_binds_matching_minor_version_oci_source(
-        self, tmp_path: Path
+    @pytest.mark.parametrize("exc_mode", [False, True])
+    def test_topology_rollback_suppressed_when_the_driver_does_not_authorize_it(
+        self, tmp_path: Path, exc_mode: bool
     ) -> None:
-        tart_driver = _FakeDriver(
-            BackendKind.MAC_TART_VM,
-            HardwareProvenance.APPLE_HARDWARE,
-            node_id="local-mac-tart-vm",
-            supported_platforms=("macos",),
-            supported_runtimes=(
-                "macos",
-                "macos-13",
-                "macos-14",
-                "macos-15",
-                "macos-26",
-                "macos-27",
-            ),
-            labels=("local", "apple-silicon"),
-        )
-        registry = DriverRegistry()
-        registry.register(tart_driver)
-
-        good_spec = SimboxProjectSpec(
-            project_name="tart-minor-oci",
-            devices=(
-                DeviceSpec(
-                    name="ci-runner",
-                    platform="macos",
-                    preset="registry.example/team/macos-26.2-base:stable",
-                    runtime="macos-26.2",
-                    backend=BackendKind.MAC_TART_VM,
-                ),
-            ),
-        )
-        res = apply_topology(
-            good_spec,
-            paths=_make_paths(tmp_path / "tart-minor-ok"),
-            registry=registry,
-            record_provenance=False,
-        )
-        assert res.ok is True
-        assert any(name == "ensure_device" for name, _ in tart_driver.calls)
-
-        # Disagreeing OCI source is rejected during planning.
-        bad_spec = SimboxProjectSpec(
-            project_name="tart-minor-mismatch",
-            devices=(
-                DeviceSpec(
-                    name="ci-runner",
-                    platform="macos",
-                    preset="registry.example/team/macos-15-base:stable",
-                    runtime="macos-26.2",
-                    backend=BackendKind.MAC_TART_VM,
-                ),
-            ),
-        )
-        with pytest.raises(FabricError, match="does not support runtime"):
-            plan_topology(
-                bad_spec,
-                nodes=[tart_driver.probe_capabilities()],
-                action="up",
-            )
-
-        # Local binding rejects when planning manifest accepts macos-26.2 OCI source
-        # but the bound local Tart driver does not advertise macos-26 or macos-26.2.
-        stale_tart_driver = _FakeDriver(
-            BackendKind.MAC_TART_VM,
-            HardwareProvenance.APPLE_HARDWARE,
-            node_id="local-mac-tart-vm",
-            supported_platforms=("macos",),
-            supported_runtimes=("macos", "macos-15"),
-            labels=("local", "apple-silicon"),
-        )
-        stale_registry = DriverRegistry()
-        stale_registry.register(stale_tart_driver)
-        with pytest.raises(
-            FabricError, match=r"local driver does not support runtime 'macos-26\.2'"
-        ):
-            apply_topology(
-                good_spec,
-                paths=_make_paths(tmp_path / "tart-minor-bind-reject"),
-                registry=stale_registry,
-                nodes=[
-                    _make_manifest(
-                        "local-mac-tart-vm",
-                        BackendKind.MAC_TART_VM,
-                        HardwareProvenance.APPLE_HARDWARE,
-                        platforms=("macos",),
-                        runtimes=("macos", "macos-26"),
-                        labels=("local", "apple-silicon"),
-                    )
-                ],
-                record_provenance=False,
-            )
-        assert not any(name == "ensure_device" for name, _ in stale_tart_driver.calls)
-
-    @pytest.mark.parametrize(
-        ("flag_key", "exc_mode"),
-        [
-            ("preserve_saved_state", False),
-            ("published_live", False),
-            ("preserve_saved_state", True),
-            ("published_live", True),
-        ],
-    )
-    def test_topology_rollback_suppressed_for_preserved_saved_state_and_published_live(
-        self,
-        tmp_path: Path,
-        flag_key: str,
-        exc_mode: bool,
-    ) -> None:
-        """CR R16 #4 + #5: topology rollback never invokes stop_device on flagged failure/exc."""
+        """A failure or exception marked rollback_unauthorized never leads to stop_device."""
         from simbox.fabric.topology import _should_rollback_boot_result
 
         # Direct helper check: failed result with flag suppresses rollback; normal ok=True still
         # participates in rollback tracking.
         failed_res = DriverActionResult(
             ok=False,
-            backend=BackendKind.MAC_TART_VM,
-            node_id="local-mac-tart-vm",
+            backend=BackendKind.LINUX_KVM_VM,
+            node_id="local-linux-kvm-vm",
             action="boot-device",
             device="mac-vm",
             detail="failed with suppression flag",
@@ -5735,12 +5434,12 @@ class TestAstraReviewFixes:
                 "lifecycle_transition": "partial_boot",
                 "partial_boot": True,
                 "cleanup_succeeded": False,
-                flag_key: True,
+                "rollback_unauthorized": True,
                 "boot_transition": {
                     "did_transition": True,
                     "partial_boot": True,
                     "cleanup_succeeded": False,
-                    flag_key: True,
+                    "rollback_unauthorized": True,
                 },
             },
         )
@@ -5748,14 +5447,13 @@ class TestAstraReviewFixes:
 
         ok_res = DriverActionResult(
             ok=True,
-            backend=BackendKind.MAC_TART_VM,
-            node_id="local-mac-tart-vm",
+            backend=BackendKind.LINUX_KVM_VM,
+            node_id="local-linux-kvm-vm",
             action="boot-device",
             device="mac-vm",
             data={
                 "lifecycle_transition": "started",
                 "did_transition": True,
-                "published_live": True,
             },
         )
         assert _should_rollback_boot_result(ok_res) is True
@@ -5766,12 +5464,12 @@ class TestAstraReviewFixes:
         class _SuppressedRollbackDriver(_FakeDriver):
             def __init__(self) -> None:
                 super().__init__(
-                    BackendKind.MAC_TART_VM,
-                    HardwareProvenance.APPLE_HARDWARE,
-                    node_id="local-mac-tart-vm",
+                    BackendKind.LINUX_KVM_VM,
+                    HardwareProvenance.LINUX_KVM,
+                    node_id="local-linux-kvm-vm",
                     supported_platforms=("macos",),
-                    supported_runtimes=("macos", "macos-26"),
-                    labels=("local", "apple-silicon"),
+                    supported_runtimes=("macos", "macos26-x64"),
+                    labels=("local",),
                 )
                 self.last_boot_transition: dict[str, Any] | None = None
 
@@ -5782,13 +5480,13 @@ class TestAstraReviewFixes:
                 transition: dict[str, Any] = {
                     "op_id": "op-suppress",
                     "device": device_name,
-                    "prior_state": "suspended" if flag_key == "preserve_saved_state" else "stopped",
+                    "prior_state": "stopped",
                     "did_transition": True,
-                    "partial_boot": flag_key == "preserve_saved_state",
+                    "partial_boot": True,
                     "attempted": True,
-                    "cleanup_attempted": flag_key == "preserve_saved_state",
-                    "cleanup_succeeded": False if flag_key == "preserve_saved_state" else None,
-                    flag_key: True,
+                    "cleanup_attempted": True,
+                    "cleanup_succeeded": False,
+                    "rollback_unauthorized": True,
                 }
                 if exc_mode:
                     # CR R17 #12: shared `last_boot_transition` deliberately describes a DIFFERENT
@@ -5803,10 +5501,8 @@ class TestAstraReviewFixes:
                         "attempted": True,
                         "cleanup_attempted": True,
                         "cleanup_succeeded": False,
-                        "preserve_saved_state": False,
-                        "published_live": False,
                     }
-                    exc = KeyboardInterrupt(f"interrupted ({flag_key})")
+                    exc = KeyboardInterrupt("interrupted")
                     object.__setattr__(exc, "boot_op_id", "op-suppress")
                     object.__setattr__(exc, "boot_transition", dict(transition))
                     raise exc
@@ -5817,14 +5513,14 @@ class TestAstraReviewFixes:
                     node_id=self._node_id,
                     action="boot-device",
                     device=device_name,
-                    detail=f"failed ({flag_key})",
+                    detail="failed",
                     data={
                         "boot_op_id": "op-suppress",
                         "boot_transition": dict(transition),
                         "lifecycle_transition": "partial_boot",
                         "partial_boot": True,
                         "cleanup_succeeded": False,
-                        flag_key: True,
+                        "rollback_unauthorized": True,
                     },
                 )
 
@@ -5839,29 +5535,29 @@ class TestAstraReviewFixes:
         reg = DriverRegistry()
         reg.register(drv)
         spec = SimboxProjectSpec(
-            project_name=f"suppress-{flag_key}-{exc_mode}",
+            project_name="suppress-rollback",
             devices=(
                 DeviceSpec(
                     name="mac-vm",
                     platform="macos",
-                    preset="macos-26-base",
-                    runtime="macos-26",
-                    backend=BackendKind.MAC_TART_VM,
+                    preset="macos26-x64",
+                    runtime="macos26-x64",
+                    backend=BackendKind.LINUX_KVM_VM,
                 ),
             ),
         )
         if exc_mode:
-            with pytest.raises(KeyboardInterrupt, match=flag_key):
+            with pytest.raises(KeyboardInterrupt, match="interrupted"):
                 apply_topology(
                     spec,
-                    paths=_make_paths(tmp_path / f"topo-{flag_key}-exc"),
+                    paths=_make_paths(tmp_path / "topo"),
                     registry=reg,
                     record_provenance=False,
                 )
         else:
             apply_res = apply_topology(
                 spec,
-                paths=_make_paths(tmp_path / f"topo-{flag_key}-res"),
+                paths=_make_paths(tmp_path / "topo"),
                 registry=reg,
                 record_provenance=False,
             )
@@ -5961,10 +5657,7 @@ class TestAstraReviewFixes:
         )
         reg = DriverRegistry()
         reg.register(drv)
-        spec = SimboxProjectSpec(
-            project_name="uuid-named",
-            devices=(DeviceSpec(name=udid, platform="ios", preset="iphone-18-pro"),),
-        )
+        spec = _iphone_project("uuid-named", udid)
         up = apply_topology(spec, paths=paths, registry=reg, dry_run=False, record_provenance=False)
         assert up.ok, up.errors
         down = teardown_topology(spec, paths=paths, registry=reg, dry_run=False)
@@ -5981,13 +5674,7 @@ class TestAstraReviewFixes:
         )
         rb_reg = DriverRegistry()
         rb_reg.register(rb_drv)
-        rb_spec = SimboxProjectSpec(
-            project_name="uuid-named-rollback",
-            devices=(
-                DeviceSpec(name=udid, platform="ios", preset="iphone-18-pro"),
-                DeviceSpec(name="second", platform="ios", preset="iphone-18-pro"),
-            ),
-        )
+        rb_spec = _iphone_project("uuid-named-rollback", udid, "second")
         rb_up = apply_topology(
             rb_spec, paths=rb_paths, registry=rb_reg, dry_run=False, record_provenance=False
         )
@@ -6006,10 +5693,7 @@ def test_teardown_accepts_only_known_selector_kinds(tmp_path: Path, kind: object
     )
     registry = DriverRegistry()
     registry.register(driver)
-    spec = SimboxProjectSpec(
-        project_name="selectors",
-        devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),),
-    )
+    spec = _iphone_project("selectors", "phone")
     assert apply_topology(
         spec, paths=paths, registry=registry, dry_run=False, record_provenance=False
     ).ok
@@ -6034,7 +5718,7 @@ def test_teardown_accepts_only_known_selector_kinds(tmp_path: Path, kind: object
 
 
 def test_round68_provisional_rollback_uuid_provenance_exception_target_and_empty_udid_guard(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """CR R68 #6, #7 & body c131a52cc004223e03084981: Provisional partial-boot rollback preserves
     verified UUID provenance (including degraded records on failed rollback), exception tracker
@@ -6061,10 +5745,7 @@ def test_round68_provisional_rollback_uuid_provenance_exception_target_and_empty
         )
         reg = DriverRegistry()
         reg.register(drv)
-        spec = SimboxProjectSpec(
-            project_name="partial-proj",
-            devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec = _iphone_project("partial-proj", "phone")
         up = apply_topology(spec, paths=paths, registry=reg, dry_run=False, record_provenance=False)
         assert up.ok is False
         assert drv.stop_calls == [(udid_a, True, False, False)]
@@ -6084,31 +5765,42 @@ def test_round68_provisional_rollback_uuid_provenance_exception_target_and_empty
         if mode in {"conflict", "agree"}:
             trans["udid"] = udid_b if mode == "conflict" else udid_a
         fake_drv = SimpleNamespace(last_boot_transition=trans)
-        targets: list[tuple[str, str, BackendKind, str]] = []
-        active: dict[Any, dict[str, Any]] = {}
+        run = topo_mod._ApplyRun(
+            spec=_iphone_project("example", name),
+            paths=paths,
+        )
         tracker = topo_mod._BootProvisionalTracker(
+            run,
             dev=DeviceSpec(name=name, platform="ios", preset="iphone-18-pro"),
             act=SimpleNamespace(node_id="local-x86sim", backend=BackendKind.LINUX_X86SIM),  # type: ignore[arg-type]
-            route=None,
-            rollback_targets=targets,
-            active_devices_state=active,
-            executed_routes_by_device={},
         )
         tracker.reconcile_boot_exception(
             driver=fake_drv,  # type: ignore[arg-type]
             clear_if_unknown=False,
             resolved_id=name,
-            other_owners_by_name={},
-            other_owners_by_id={},
-            prior_owned_devices={},
         )
         if mode == "conflict":
-            assert targets == [] and active == {}
+            assert run.rollback_targets == {} and run.active == {}
         else:
             expected_target = name if mode == "name" else udid_a
-            assert targets == [(name, expected_target, BackendKind.LINUX_X86SIM, "local-x86sim")]
-            rows = [(r["device_id"], r["device_id_kind"]) for r in active.values()]
+            [(key, target)] = run.rollback_targets.items()
+            assert key[:3] == (name, "local-x86sim", "linux-x86sim")
+            assert target == (expected_target, True)
+            rows = [(r["device_id"], r["device_id_kind"]) for r in run.active.values()]
             assert rows == [(name, "name") if mode == "name" else (udid_a, "uuid")]
+
+    # An interruption while the resolved ID replaces the provisional one keeps the device tracked.
+    before = dict(run.rollback_targets), dict(run.active)
+
+    def interrupt(*_: object) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(topo_mod, "_make_device_record_key", interrupt)
+        for replace_target in (tracker.set_rollback, tracker.set_active):
+            with pytest.raises(KeyboardInterrupt):
+                replace_target(udid_b)
+    assert before[0] and before == (run.rollback_targets, run.active)
 
     # 3. Empty udid with device_id_kind="uuid" is rejected instead of falling back to device_name.
     paths_e = SimboxPaths(home=tmp_path / "empty-udid")
@@ -6119,10 +5811,7 @@ def test_round68_provisional_rollback_uuid_provenance_exception_target_and_empty
     )
     reg_e = DriverRegistry()
     reg_e.register(drv_e)
-    spec_e = SimboxProjectSpec(
-        project_name="empty-udid-proj",
-        devices=(DeviceSpec(name=udid_a, platform="ios", preset="iphone-18-pro"),),
-    )
+    spec_e = _iphone_project("empty-udid-proj", udid_a)
     assert apply_topology(
         spec_e, paths=paths_e, registry=reg_e, dry_run=False, record_provenance=False
     ).ok
@@ -6168,10 +5857,7 @@ def test_round69_topology_state_conflict_x86sim_uuid_rollback_and_ensure_binding
             )
             r_st = DriverRegistry()
             r_st.register(d_st)
-            s_st = SimboxProjectSpec(
-                project_name="conflict-proj",
-                devices=(DeviceSpec("phone", "ios", "iphone-18-pro"),),
-            )
+            s_st = _iphone_project("conflict-proj", "phone")
             assert apply_topology(
                 s_st, paths=p_st, registry=r_st, dry_run=False, record_provenance=False
             ).ok
@@ -6195,13 +5881,7 @@ def test_round69_topology_state_conflict_x86sim_uuid_rollback_and_ensure_binding
         )
         r_rb = DriverRegistry()
         r_rb.register(d_rb)
-        s_rb = SimboxProjectSpec(
-            project_name="name-only-rb",
-            devices=(
-                DeviceSpec("dev1", "ios", "iphone-18-pro"),
-                DeviceSpec("dev2", "ios", "iphone-18-pro"),
-            ),
-        )
+        s_rb = _iphone_project("name-only-rb", "dev1", "dev2")
         res_rb = apply_topology(
             s_rb, paths=p_rb, registry=r_rb, dry_run=False, record_provenance=False
         )
@@ -6257,9 +5937,11 @@ def test_round69_topology_state_conflict_x86sim_uuid_rollback_and_ensure_binding
     turbo = Mock(spec=["list_frozen_devices"])
     turbo.list_frozen_devices.return_value = []
     driver = LinuxX86SimDriver(paths=paths, client=client, turbo_client=turbo)
-    targets: list[tuple[str, str, BackendKind, str]] = []
+    run = topo_mod._ApplyRun(
+        spec=Mock(spec=SimboxProjectSpec, project_name="bind-test"), paths=paths
+    )
     ok = topo_mod._execute_apply_boot_step(
-        clean_spec=Mock(spec=SimboxProjectSpec, project_name="bind-test"),
+        run,
         dev=DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),
         act=topo_mod.TopologyAction(
             device_name="phone",
@@ -6269,20 +5951,10 @@ def test_round69_topology_state_conflict_x86sim_uuid_rollback_and_ensure_binding
             reason="test",
         ),
         driver=driver,
-        route=None,
-        other_owners_by_name={},
-        other_owners_by_id={},
-        prior_owned_devices={},
-        active_devices_state={},
-        resolved_device_ids={},
-        executed_routes_by_device={},
-        rollback_targets=targets,
-        results=[],
-        errors=[],
     )
     assert not ok
     if replacement:
-        assert targets == []
+        assert run.rollback_targets == {}
     assert client.start_device.call_count == (0 if replacement else 1)
     if not replacement:
         kwargs = client.start_device.call_args.kwargs
@@ -6326,10 +5998,7 @@ def test_round70_topology_rollback_requires_transition_or_non_running_ensure(
     drv.boot_device = _boot  # type: ignore[method-assign]
     reg = DriverRegistry()
     reg.register(drv)
-    spec = SimboxProjectSpec(
-        project_name="r70-rollback",
-        devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),),
-    )
+    spec = _iphone_project("r70-rollback", "phone")
     if case == "unconfirmed_interrupt":
         with pytest.raises(KeyboardInterrupt):
             apply_topology(spec, paths=paths, registry=reg)
@@ -6392,10 +6061,7 @@ def test_round71_topology_scoped_boot_transition_conflict_vetoes_rollback(
     drv.boot_device = _boot  # type: ignore[method-assign]
     reg = DriverRegistry()
     reg.register(drv)
-    spec = SimboxProjectSpec(
-        project_name="r71-scoped-rb",
-        devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),),
-    )
+    spec = _iphone_project("r71-scoped-rb", "phone")
     res = apply_topology(spec, paths=paths, registry=reg)
     assert not res.ok
     assert drv.stop_calls == ([(udid_a, True, False, False)] if mode == "matching_scoped" else [])
@@ -6435,10 +6101,7 @@ def test_round89_unconfirmed_interrupt_quarantine_teardown_and_reapply_verificat
     drv.boot_device = _interrupt_boot  # type: ignore[method-assign]
     reg = DriverRegistry()
     reg.register(drv)
-    spec = SimboxProjectSpec(
-        project_name="quarantine-proj",
-        devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),),
-    )
+    spec = _iphone_project("quarantine-proj", "phone")
 
     with pytest.raises(KeyboardInterrupt, match="before dispatch"):
         apply_topology(spec, paths=paths, registry=reg, record_provenance=False)
@@ -6551,13 +6214,7 @@ def test_round89_mixed_teardown_invalid_unconfirmed_flag_and_bad_ensure_path(
     )
     reg = DriverRegistry()
     reg.register(drv)
-    spec = SimboxProjectSpec(
-        project_name="mixed-proj",
-        devices=(
-            DeviceSpec(name="dev1", platform="ios", preset="iphone-18-pro"),
-            DeviceSpec(name="dev2", platform="ios", preset="iphone-18-pro"),
-        ),
-    )
+    spec = _iphone_project("mixed-proj", "dev1", "dev2")
     with pytest.raises(KeyboardInterrupt, match="before dev2 transition"):
         apply_topology(spec, paths=paths, registry=reg, record_provenance=False)
     # Apply rollback tried ONLY confirmed dev1 (failed), skipped unconfirmed dev2.
@@ -6622,10 +6279,7 @@ def test_round89_mixed_teardown_invalid_unconfirmed_flag_and_bad_ensure_path(
         )
         reg_bad = DriverRegistry()
         reg_bad.register(drv_bad)
-        spec_bad = SimboxProjectSpec(
-            project_name="bad-path-proj",
-            devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec_bad = _iphone_project("bad-path-proj", "phone")
         res_bad = apply_topology(spec_bad, paths=p_bad, registry=reg_bad, record_provenance=False)
         assert res_bad.ok is False
         assert any("device_path" in err for err in res_bad.errors), res_bad.errors
@@ -6641,10 +6295,7 @@ def test_round89_mixed_teardown_invalid_unconfirmed_flag_and_bad_ensure_path(
         )
         reg_good = DriverRegistry()
         reg_good.register(drv_good)
-        spec_good = SimboxProjectSpec(
-            project_name="good-path-proj",
-            devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),),
-        )
+        spec_good = _iphone_project("good-path-proj", "phone")
         res_good = apply_topology(
             spec_good, paths=p_good, registry=reg_good, record_provenance=False
         )
@@ -6675,9 +6326,7 @@ def test_linux_rollback_and_teardown_require_consistent_selectors(
     )
     registry = DriverRegistry()
     registry.register(driver)
-    spec = SimboxProjectSpec(
-        project_name="demo", devices=(DeviceSpec("phone", "ios", "iphone-18-pro"),)
-    )
+    spec = _iphone_project("demo", "phone")
     result = apply_topology(
         spec, paths=paths, registry=registry, dry_run=False, record_provenance=False
     )
@@ -6699,12 +6348,10 @@ def test_linux_rollback_and_teardown_require_consistent_selectors(
     assert driver.stop_calls == ([(uid, True, False, False)] if case == "nested" else [])
 
 
-def test_round90_tart_generic_macos_embedded_conflicts_vetoes_and_quarantine_reapply(
+def test_round90_embedded_conflicts_vetoes_and_quarantine_reapply(
     tmp_path: Path,
 ) -> None:
-    """CR R90 #4, #5, #6, #7 + F90-1 & F90-4:
-    - Generic Tart runtime='macos' routes and binds with unversioned OCI source while versioned
-      requests still enforce OCI source version evidence.
+    """CR R90 #5, #6, #7 + F90-1 & F90-4:
     - Flagless embedded boot_transition identity conflicts and rollback vetoes are enforced even
       when a same-operation lookup supplies a positive transition.
     - Quarantined devices require affirmative transition evidence before clearing quarantine.
@@ -6713,90 +6360,7 @@ def test_round90_tart_generic_macos_embedded_conflicts_vetoes_and_quarantine_rea
     udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
     udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
 
-    # 1. R90 #4 (PRRT_kwDOWLcHvc7EPNzV): Generic Tart runtime="macos" + unversioned OCI source.
-    tart_drv = _FakeDriver(
-        BackendKind.MAC_TART_VM,
-        HardwareProvenance.APPLE_HARDWARE,
-        node_id="local-mac-tart-vm",
-        host_os="darwin",
-        host_arch="arm64",
-        supported_platforms=("macos",),
-        supported_runtimes=("macos", "macos-26"),
-        labels=("local", "apple-silicon"),
-        boot_data_by_device={"ci-runner": {"lifecycle_transition": "started"}},
-    )
-    tart_reg = DriverRegistry()
-    tart_reg.register(tart_drv)
-    generic_spec = SimboxProjectSpec(
-        project_name="tart-generic",
-        devices=(
-            DeviceSpec(
-                name="ci-runner",
-                platform="macos",
-                preset="registry.example/team/custom:stable",
-                runtime="macos",
-                backend=BackendKind.MAC_TART_VM,
-            ),
-        ),
-    )
-    planned_generic = plan_topology(
-        generic_spec, nodes=[tart_drv.probe_capabilities()], action="up"
-    )
-    assert planned_generic.actions[0].node_id == "local-mac-tart-vm"
-    applied_generic = apply_topology(
-        generic_spec,
-        paths=_make_paths(tmp_path / "tart-generic"),
-        registry=tart_reg,
-        record_provenance=False,
-    )
-    assert applied_generic.ok is True
-
-    # Versioned macos-26.2 still rejects unversioned OCI source in both plan and local binding.
-    bad_ver_spec = SimboxProjectSpec(
-        project_name="tart-ver-bad",
-        devices=(
-            DeviceSpec(
-                name="ci-runner",
-                platform="macos",
-                preset="registry.example/team/custom:stable",
-                runtime="macos-26.2",
-                backend=BackendKind.MAC_TART_VM,
-            ),
-        ),
-    )
-    with pytest.raises(FabricError, match="does not support runtime"):
-        plan_topology(bad_ver_spec, nodes=[tart_drv.probe_capabilities()], action="up")
-    with pytest.raises(FabricError, match="does not support runtime"):
-        apply_topology(
-            bad_ver_spec,
-            paths=_make_paths(tmp_path / "tart-ver-bad"),
-            registry=tart_reg,
-            record_provenance=False,
-        )
-
-    good_ver_spec = SimboxProjectSpec(
-        project_name="tart-ver-good",
-        devices=(
-            DeviceSpec(
-                name="ci-runner",
-                platform="macos",
-                preset="registry.example/team/macos-26.2-base:stable",
-                runtime="macos-26.2",
-                backend=BackendKind.MAC_TART_VM,
-            ),
-        ),
-    )
-    assert (
-        apply_topology(
-            good_ver_spec,
-            paths=_make_paths(tmp_path / "tart-ver-good"),
-            registry=tart_reg,
-            record_provenance=False,
-        ).ok
-        is True
-    )
-
-    # 2. R90 #5 & #6 (PRRT_kwDOWLcHvc7EPNzY & PRRT_kwDOWLcHvc7EPNzc):
+    # 1. R90 #5 & #6 (PRRT_kwDOWLcHvc7EPNzY & PRRT_kwDOWLcHvc7EPNzc):
     # Flagless embedded identity conflicts & exception vetoes beat positive lookup transitions.
     class _LookupTransitionDriver(_FakeDriver):
         def __init__(self, *args: Any, lookup_rec: dict[str, Any] | None = None, **kwargs: Any):
@@ -6810,12 +6374,9 @@ def test_round90_tart_generic_macos_embedded_conflicts_vetoes_and_quarantine_rea
             rec.setdefault("op_id", op_id)
             return rec
 
-    spec = SimboxProjectSpec(
-        project_name="r90-proj",
-        devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),),
-    )
+    spec = _iphone_project("r90-proj", "phone")
 
-    # 2a. Normal apply: flagless embedded udid=B conflicts with result A + lookup A.
+    # 1a. Normal apply: flagless embedded udid=B conflicts with result A + lookup A.
     p_conflict = _make_paths(tmp_path / "embedded-conflict-normal")
     conflict_boot = {
         "udid": udid_a,
@@ -6838,11 +6399,10 @@ def test_round90_tart_generic_macos_embedded_conflicts_vetoes_and_quarantine_rea
     assert drv_conflict.stop_calls == []
     assert load_topology_state(p_conflict) == {}
 
-    # 2b. Exception apply: flagless embedded udid=B vs lookup A suppresses rollback;
+    # 1b. Exception apply: flagless embedded udid=B vs lookup A suppresses rollback;
     # flagless embedded vetoes suppress rollback; clean lookup control stops A.
     for exc_case in (
         "embedded_udid_b",
-        "preserve_saved_state",
         "cleanup_succeeded",
         "rollback_unauthorized",
         "lookup_control",
@@ -6870,7 +6430,7 @@ def test_round90_tart_generic_macos_embedded_conflicts_vetoes_and_quarantine_rea
         else:
             assert drv_exc.stop_calls == []
 
-    # 3. R90 #7 (PRRT_kwDOWLcHvc7EPNzi) + F90-1: Quarantine never clears without affirmative start.
+    # 2. R90 #7 (PRRT_kwDOWLcHvc7EPNzi) + F90-1: Quarantine never clears without affirmative start.
     for backend, prov in (
         (BackendKind.LINUX_X86SIM, HardwareProvenance.LINUX_EMULATED),
         (BackendKind.MAC_NATIVE, HardwareProvenance.APPLE_HARDWARE),
@@ -6954,7 +6514,7 @@ def test_round90_tart_generic_macos_embedded_conflicts_vetoes_and_quarantine_rea
                 assert down.ok is False
                 assert drv_re.stop_calls == []
 
-    # 4. F90-4: Confirmed ownership downgrades to unconfirmed if reapply positively observes
+    # 3. F90-4: Confirmed ownership downgrades to unconfirmed if reapply positively observes
     # shutdown and is interrupted before any transition, while observed running preserves it.
     for observed_state in ("Shutdown", "Running"):
         p_f4 = _make_paths(tmp_path / f"f90-4-{observed_state}")

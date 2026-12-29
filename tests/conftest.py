@@ -75,7 +75,7 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.setenv("SIMBOX_SSHD_ETC_DIR", str(tmp_path / "_isolated_etc_ssh"))
         monkeypatch.setenv("SIMBOX_GUEST_STATE_DIR", str(tmp_path / "_isolated_guest_state"))
         monkeypatch.setattr("simbox.paths._OPT_REIMS_DIR", fake_opt)
-        monkeypatch.setattr("simbox.paths.shutil.which", lambda _name: None)
+        monkeypatch.setattr("simbox.paths.shutil.which", lambda _name, path=None: None)
         monkeypatch.setattr("simbox.engine.libs._SPICE_LIB_CANDIDATES", ())
         monkeypatch.setattr("simbox.engine.libs._LDCONFIG_FALLBACK_PATHS", ())
         monkeypatch.setattr(
@@ -106,7 +106,6 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.delenv("SIMBOX_CONSOLE_URL", raising=False)
         monkeypatch.delenv("SIMBOX_JOIN_CODE", raising=False)
         monkeypatch.delenv("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", raising=False)
-        monkeypatch.delenv("TART_HOME", raising=False)
         monkeypatch.setattr("simbox.turbo.freeze._PROC_ROOT", tmp_path / "_isolated_proc")
         monkeypatch.setattr(
             "simbox.turbo.host_tune._PROC_CPUINFO", tmp_path / "_isolated_proc_cpuinfo"
@@ -181,7 +180,7 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.setattr(
             "simbox.deploy.probe._USERNS_SYSCTL", tmp_path / "_isolated_deploy_userns"
         )
-        monkeypatch.setattr("simbox.deploy.probe.shutil.which", lambda _name: None)
+        monkeypatch.setattr("simbox.deploy.probe.shutil.which", lambda _name, path=None: None)
         yield
 
 

@@ -42,11 +42,13 @@ public final class Probe extends Activity implements SensorEventListener {
     private Sensor accelerometer;
     private Sensor gyroscope;
     private TextView status;
+    private ScrollView scroll;
     private Recording recording;
     /** Set while a motion step counts down or records. */
     private Recording.Motion motion;
     /** Set when run by the computer instead of by hand. */
     private boolean automatic;
+    private String firstResetId;
     private boolean watchingLifecycle;
     private boolean leftApp;
 
@@ -63,9 +65,15 @@ public final class Probe extends Activity implements SensorEventListener {
         boolean fromRecents =
                 (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
         // Android hands the first intent back later, when the automatic run may be long over.
-        automatic = token != null && token.matches("[0-9a-f]{32}")
+        automatic = !getIntent().hasExtra("manual") && token != null && token.matches("[0-9a-f]{32}")
                 && (state == null ? !fromRecents : state.getBoolean("automatic"));
-        startOver(automatic ? token : UUID.randomUUID().toString().replace("-", ""));
+        startOver(automatic ? token : null);
+        if (state == null && !fromRecents && !getIntent().hasExtra("auto")) {
+            String manual = getIntent().getStringExtra("manual");
+            if (manual != null && manual.matches("[0-9a-f]{32}")) {
+                firstResetId = manual;
+            }
+        }
         if (automatic && getSystemService(KeyguardManager.class).isKeyguardLocked()) {
             // The lock screen covers the app, which would add events that nobody caused.
             show("Unlock the phone, then start the run again from the computer.");
@@ -97,9 +105,10 @@ public final class Probe extends Activity implements SensorEventListener {
         addButton(column, "Start over",
                 () -> {
                     automatic = false;
-                    startOver(UUID.randomUUID().toString().replace("-", ""));
+                    startOver(firstResetId);
+                    firstResetId = null;
                 });
-        ScrollView scroll = new ScrollView(this);
+        scroll = new ScrollView(this);
         scroll.setFitsSystemWindows(true);
         scroll.addView(column);
         setContentView(scroll);
@@ -121,6 +130,8 @@ public final class Probe extends Activity implements SensorEventListener {
 
     private void show(String text) {
         status.setText(text);
+        // The buttons can fill a small window, and the text is above them.
+        scroll.scrollTo(0, 0);
     }
 
     private void setButtonsEnabled(boolean enabled) {
@@ -131,6 +142,9 @@ public final class Probe extends Activity implements SensorEventListener {
 
     private void startOver(String id) {
         watchingLifecycle = false;
+        if (id == null) {
+            id = UUID.randomUUID().toString().replace("-", "");
+        }
         recording = new Recording("android", isSimulator() ? "simulator" : "phone",
                 readBuild(), id, model());
         recordFacts();
@@ -200,7 +214,7 @@ public final class Probe extends Activity implements SensorEventListener {
         }
         note("resume");
         watchingLifecycle = false;
-        show("Leave and come back: done.");
+        show("Leave and come back: done." + stillToDo());
         if (automatic) {
             countDown("still", 10_000);
         }
@@ -209,14 +223,13 @@ public final class Probe extends Activity implements SensorEventListener {
     // Motion
 
     private void countDown(String step, int milliseconds) {
+        String getReady = Recording.getReady(step, watchingLifecycle);
         watchingLifecycle = false;
         recording.motions.remove(step);
         motion = new Recording.Motion(step, accelerometer == null ? null : "m/s2",
                 gyroscope == null ? null : "rad/s");
         setButtonsEnabled(false);
-        show(step.equals("still")
-                ? "Put the phone flat on a table and let go. Starting in 3 seconds."
-                : "Get ready to " + step + ". Starting in 3 seconds.");
+        show(getReady);
         handler.postDelayed(() -> listen(milliseconds), COUNTDOWN_MILLISECONDS);
     }
 
@@ -244,12 +257,11 @@ public final class Probe extends Activity implements SensorEventListener {
 
     private void finishMotion() {
         Recording.Motion finished = motion;
-        String silent = accelerometer != null && !finished.has(true) ? "accelerometer"
-                : gyroscope != null && !finished.has(false) ? "gyroscope" : null;
+        String silent = finished.silentSensor();
         String message = silent == null ? "Done: " + finished.step + "."
                 : "The " + silent + " sent nothing. You can do that step again.";
-        stopMotion(message);
         recording.motions.put(finished.step, finished);
+        stopMotion(message + stillToDo());
         if (automatic) {
             save(message + "\n");
         }
@@ -271,11 +283,19 @@ public final class Probe extends Activity implements SensorEventListener {
         show(message);
     }
 
+    /** An automatic run never does every step, so it has nothing to remind anyone of. */
+    private String stillToDo() {
+        String missing = recording.missing();
+        return automatic || missing.isEmpty() ? "" : "\nStill to do: " + missing + ".";
+    }
+
     private void save(String before) {
         try {
             // Separate names, so an automatic run never replaces a walk recorded by hand.
             recording.write(new File(getFilesDir(), automatic ? "auto.jsonl" : "recording.jsonl"));
-            show(before + "Saved. The computer can fetch it now.");
+            String missing = stillToDo();
+            show(before + "Saved. The computer can fetch it now."
+                    + (missing.isEmpty() ? "" : missing + " Then save again."));
             // Whatever is done next is done by hand.
             automatic = false;
         } catch (IOException error) {

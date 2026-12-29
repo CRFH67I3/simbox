@@ -23,6 +23,7 @@ from simbox.fabric.cas_transfer import (
     resolve_app_artifact,
     validate_cas_artifact_id,
 )
+from simbox.fabric.device_selectors import android_boot_serial, resolve_workload_target
 from simbox.fabric.drivers.remote_mesh import RemoteMeshClient, RemoteMeshDriver
 from simbox.fabric.mesh_protocol import MeshOperationError, validate_mesh_timeout
 from simbox.fabric.models import (
@@ -142,26 +143,24 @@ class VerifyPlan:
     timeout_seconds: float = 120.0
 
     def __post_init__(self) -> None:
-        clean_dev = validate_driver_device_name(self.device_name)
+        validate_driver_device_name(self.device_name)
         if self.bundle_id is None and self.app_path is None and self.artifact_id is None:
             raise FabricError("Verification requires --bundle-id, --app or --artifact-id")
-        clean_bundle = (
-            validate_driver_bundle_id(self.bundle_id) if self.bundle_id is not None else None
-        )
-        clean_plat = validate_fabric_slug(self.platform, "platform")
-        default_preset = "default" if clean_plat == "android" else "iphone-17-pro"
+        if self.bundle_id is not None:
+            validate_driver_bundle_id(self.bundle_id)
+        validate_fabric_slug(self.platform, "platform")
+        default_preset = "default" if self.platform == "android" else "iphone-17-pro"
         clean_preset = validate_driver_preset(
             self.preset if self.preset is not None else default_preset
         )
-        clean_args = validate_driver_launch_args(self.launch_args)
+        validate_driver_launch_args(self.launch_args)
         if self.app_path is not None and self.artifact_id is not None:
             raise FabricError("Specify either app_path or artifact_id for verification, not both")
         clean_app = (
             validate_driver_path(self.app_path, "app_path") if self.app_path is not None else None
         )
-        clean_aid = (
-            validate_cas_artifact_id(self.artifact_id) if self.artifact_id is not None else None
-        )
+        if self.artifact_id is not None:
+            validate_cas_artifact_id(self.artifact_id)
         clean_settle = validate_finite_float(
             self.settle_seconds,
             label="VerifyPlan.settle_seconds",
@@ -176,18 +175,15 @@ class VerifyPlan:
             maximum=1.0,
             error_cls=FabricError,
         )
-        clean_tol = validate_int_range(
+        validate_int_range(
             self.channel_tolerance,
             label="VerifyPlan.channel_tolerance",
             minimum=0,
             maximum=255,
             error_cls=FabricError,
         )
-        clean_baseline = (
+        if self.baseline_node_id is not None:
             validate_fabric_slug(self.baseline_node_id, "baseline_node_id")
-            if self.baseline_node_id is not None
-            else None
-        )
         clean_nodes = tuple(
             validate_fabric_slug(nid, "target_node_ids") for nid in self.target_node_ids
         )
@@ -216,17 +212,10 @@ class VerifyPlan:
         )
         clean_timeout = validate_mesh_timeout(self.timeout_seconds, field_name="timeout_seconds")
 
-        object.__setattr__(self, "device_name", clean_dev)
-        object.__setattr__(self, "bundle_id", clean_bundle)
-        object.__setattr__(self, "platform", clean_plat)
         object.__setattr__(self, "preset", clean_preset)
         object.__setattr__(self, "app_path", clean_app)
-        object.__setattr__(self, "artifact_id", clean_aid)
-        object.__setattr__(self, "launch_args", clean_args)
         object.__setattr__(self, "settle_seconds", clean_settle)
         object.__setattr__(self, "max_diff_ratio", clean_max_diff)
-        object.__setattr__(self, "channel_tolerance", clean_tol)
-        object.__setattr__(self, "baseline_node_id", clean_baseline)
         object.__setattr__(self, "target_node_ids", clean_nodes)
         object.__setattr__(self, "trace_out", clean_trace)
         object.__setattr__(self, "timeout_seconds", clean_timeout)
@@ -374,7 +363,6 @@ def _evaluate_verify_candidate(
     if plan.launch_args and manifest.backend in {
         BackendKind.LINUX_X86SIM,
         BackendKind.ANDROID,
-        BackendKind.MAC_TART_VM,
         BackendKind.LINUX_KVM_VM,
     }:
         return (
@@ -430,11 +418,7 @@ def _classify_stage_failure(
         if isinstance(raw_code, str) and raw_code.strip().lower() in _INFRA_ERROR_CODES:
             return "infra_error"
     lower = detail.lower()
-    if stage in ("preflight", "ensure"):
-        if any(m in lower for m in _ENV_MISMATCH_MARKERS):
-            return "env_mismatch"
-        return "infra_error"
-    if stage == "boot":
+    if stage in ("preflight", "ensure", "boot"):
         if any(m in lower for m in _ENV_MISMATCH_MARKERS):
             return "env_mismatch"
         return "infra_error"
@@ -447,27 +431,6 @@ def _classify_stage_failure(
             return "env_mismatch"
         return "app_failure"
     return "infra_error"
-
-
-def _extract_android_boot_serial(
-    boot_res: DriverActionResult | None,
-    boot_exc: BaseException | None = None,
-) -> str | None:
-    candidates: list[Mapping[str, Any]] = []
-    if boot_res is not None:
-        candidates.append(boot_res.data)
-        nested = boot_res.data.get("boot_transition")
-        if isinstance(nested, Mapping):
-            candidates.append(nested)
-    if boot_exc is not None:
-        exc_trans = getattr(boot_exc, "boot_transition", None)
-        if isinstance(exc_trans, Mapping):
-            candidates.append(exc_trans)
-    for rec in candidates:
-        raw = rec.get("serial")
-        if isinstance(raw, str) and raw.strip():
-            return raw.strip()
-    return None
 
 
 def _stop_device_with_android_pin(
@@ -554,33 +517,72 @@ def _run_verify_on_node(
     ownership_unknown = False
     cleanup_action = "none"
     stage = "ensure"
+    outcome_run: NodeVerifyRun | None = None
 
-    def _elapsed_ms() -> float:
-        return round(max(0.0, (time.monotonic() - started) * 1000.0), 2)
-
-    def _finish_fail(
-        status: str, detail: str, *, data: Mapping[str, Any] | None = None
+    def finish(
+        status: str,
+        detail: str,
+        *,
+        data: dict[str, Any],
+        screenshot: bytes | None = None,
     ) -> NodeVerifyRun:
-        return NodeVerifyRun(
+        nonlocal outcome_run
+        digest = hashlib.sha256(screenshot).hexdigest() if screenshot is not None else None
+        elapsed = round(max(0.0, (time.monotonic() - started) * 1000.0), 2)
+        ok = status == "ok"
+        if not ok:
+            detail = sanitize_detail(detail)
+            data = sanitize_json_data(dict(data or {}))
+        outcome_run = NodeVerifyRun(
             run_id=run_id,
             node_id=manifest.node_id,
             backend=manifest.backend,
             provenance=manifest.provenance,
-            ok=False,
+            ok=ok,
             status=status,
             stage=stage,
-            duration_ms=_elapsed_ms(),
+            duration_ms=elapsed,
             device_name=plan.device_name,
             platform=plan.platform,
             preset=preset,
             runtime=plan.runtime,
-            detail=sanitize_detail(detail),
-            warnings=tuple(warnings),
-            cleanup_action=cleanup_action,
-            data=sanitize_json_data(dict(data or {})),
+            detail=detail,
+            screenshot_bytes=screenshot,
+            screenshot_sha256=digest,
+            data=data,
+        )
+        return outcome_run
+
+    def action_failure(result: DriverActionResult, action: str) -> NodeVerifyRun:
+        status = _classify_stage_failure(
+            stage,
+            result.detail,
+            uncertain=result.data.get("outcome") == "uncertain",
+            data=result.data,
+        )
+        detail = result.detail or f"{action} failed on {manifest.node_id}"
+        return finish(status, detail, data=result.data)
+
+    def transfer_failure(exc: Exception) -> NodeVerifyRun:
+        msg = exc.message if isinstance(exc, SimboxError) else (str(exc) or type(exc).__name__)
+        return finish(
+            "infra_error",
+            msg,
+            data={"error_domain": "artifact_transfer", "error_type": type(exc).__name__},
         )
 
-    outcome_run: NodeVerifyRun | None = None
+    def transport_failure(exc: MeshOperationError, uncertain: bool) -> NodeVerifyRun:
+        return finish(
+            "uncertain" if uncertain else "infra_error",
+            exc.message,
+            data={
+                "code": exc.code,
+                "op_id": exc.op_id,
+                "outcome": exc.outcome,
+                "error_domain": "transport",
+            },
+        )
+
     verified_boot_uuid: str | None = None
     booted_android_serial: str | None = None
     try:
@@ -593,15 +595,7 @@ def _run_verify_on_node(
         )
         ens_res = driver.ensure_device(spec)
         if not ens_res.ok:
-            uncertain = ens_res.data.get("outcome") == "uncertain"
-            outcome_run = _finish_fail(
-                _classify_stage_failure(
-                    stage, ens_res.detail, uncertain=uncertain, data=ens_res.data
-                ),
-                ens_res.detail or f"ensure_device failed on {manifest.node_id}",
-                data=ens_res.data,
-            )
-            return outcome_run
+            return action_failure(ens_res, "ensure_device")
         created_by_ensure = ens_res.data.get("created") is True
         ensured_uuid = extract_verified_result_uuid(ens_res)
         ensured_device_path = extract_verified_result_device_path(ens_res)
@@ -635,19 +629,9 @@ def _run_verify_on_node(
                 boot_exc=boot_exc,
                 created_by_ensure=created_by_ensure,
             )
-            booted_android_serial = _extract_android_boot_serial(None, boot_exc)
+            booted_android_serial = android_boot_serial(boot_exc)
             if isinstance(boot_exc, MeshOperationError):
-                outcome_run = _finish_fail(
-                    "uncertain" if boot_uncertain else "infra_error",
-                    boot_exc.message,
-                    data={
-                        "code": boot_exc.code,
-                        "op_id": boot_exc.op_id,
-                        "outcome": boot_exc.outcome,
-                        "error_domain": "transport",
-                    },
-                )
-                return outcome_run
+                return transport_failure(boot_exc, boot_uncertain)
             raise
 
         evidence = resolve_boot_evidence(
@@ -659,34 +643,26 @@ def _run_verify_on_node(
         )
         started_by_us, already_booted, boot_uncertain, ownership_unknown = evidence.ownership
         verified_boot_uuid = evidence.verified_uuid
-        booted_android_serial = _extract_android_boot_serial(boot_res)
+        booted_android_serial = android_boot_serial(boot_res)
         if evidence.unready:
-            outcome_run = _finish_fail(
-                "infra_error", "The simulator did not reach home.", data=boot_res.data
-            )
-            return outcome_run
+            return finish("infra_error", "The simulator did not reach home.", data=boot_res.data)
 
         if boot_uncertain:
-            outcome_run = _finish_fail(
+            return finish(
                 "uncertain",
                 boot_res.detail or f"boot_device outcome uncertain on {manifest.node_id}",
                 data=boot_res.data,
             )
-            return outcome_run
 
         if not boot_res.ok:
-            outcome_run = _finish_fail(
+            return finish(
                 _classify_stage_failure(stage, boot_res.detail, data=boot_res.data),
                 boot_res.detail or f"boot_device failed on {manifest.node_id}",
                 data=boot_res.data,
             )
-            return outcome_run
 
-        workload_uuid = verified_boot_uuid or ensured_uuid
-        workload_target = (
-            workload_uuid
-            if manifest.backend is BackendKind.MAC_NATIVE and workload_uuid is not None
-            else plan.device_name
+        workload_target = resolve_workload_target(
+            manifest.backend, plan.device_name, verified_boot_uuid or ensured_uuid
         )
 
         # 3. Install app artifact (optional when verifying a pre-installed bundle_id)
@@ -703,20 +679,7 @@ def _run_verify_on_node(
                 except MeshOperationError:
                     raise
                 except (SimboxError, OSError, ValueError) as exc:
-                    msg = (
-                        exc.message
-                        if isinstance(exc, SimboxError)
-                        else (str(exc) or type(exc).__name__)
-                    )
-                    outcome_run = _finish_fail(
-                        "infra_error",
-                        msg,
-                        data={
-                            "error_domain": "artifact_transfer",
-                            "error_type": type(exc).__name__,
-                        },
-                    )
-                    return outcome_run
+                    return transfer_failure(exc)
             else:
                 with tempfile.TemporaryDirectory(
                     dir=temp_dir, prefix="simbox-verify-install-"
@@ -726,20 +689,7 @@ def _run_verify_on_node(
                             store, resolved_artifact_id, Path(tmp_inst)
                         )
                     except (SimboxError, OSError, ValueError) as exc:
-                        msg = (
-                            exc.message
-                            if isinstance(exc, SimboxError)
-                            else (str(exc) or type(exc).__name__)
-                        )
-                        outcome_run = _finish_fail(
-                            "infra_error",
-                            msg,
-                            data={
-                                "error_domain": "artifact_transfer",
-                                "error_type": type(exc).__name__,
-                            },
-                        )
-                        return outcome_run
+                        return transfer_failure(exc)
                     try:
                         inst_res = driver.install_app(
                             workload_target, materialized, timeout=plan.timeout_seconds
@@ -748,15 +698,7 @@ def _run_verify_on_node(
                         with contextlib.suppress(OSError):
                             remove_path_force(materialized)
             if not inst_res.ok:
-                uncertain = inst_res.data.get("outcome") == "uncertain"
-                outcome_run = _finish_fail(
-                    _classify_stage_failure(
-                        stage, inst_res.detail, uncertain=uncertain, data=inst_res.data
-                    ),
-                    inst_res.detail or f"install_app failed on {manifest.node_id}",
-                    data=inst_res.data,
-                )
-                return outcome_run
+                return action_failure(inst_res, "install_app")
 
         # 4. Launch app
         stage = "launch"
@@ -767,15 +709,7 @@ def _run_verify_on_node(
             timeout=plan.timeout_seconds,
         )
         if not launch_res.ok:
-            uncertain = launch_res.data.get("outcome") == "uncertain"
-            outcome_run = _finish_fail(
-                _classify_stage_failure(
-                    stage, launch_res.detail, uncertain=uncertain, data=launch_res.data
-                ),
-                launch_res.detail or f"launch_app failed on {manifest.node_id}",
-                data=launch_res.data,
-            )
-            return outcome_run
+            return action_failure(launch_res, "launch_app")
 
         if plan.settle_seconds > 0.0:
             time.sleep(plan.settle_seconds)
@@ -787,75 +721,43 @@ def _run_verify_on_node(
             shot_res = driver.screenshot(workload_target, shot_path, timeout=plan.timeout_seconds)
             if not shot_res.ok:
                 uncertain = shot_res.data.get("outcome") == "uncertain"
-                outcome_run = _finish_fail(
+                return finish(
                     "uncertain" if uncertain else "infra_error",
                     shot_res.detail or f"screenshot failed on {manifest.node_id}",
                     data=shot_res.data,
                 )
-                return outcome_run
             png_bytes = read_bounded_regular_bytes(shot_path, MAX_PNG_FILE_BYTES)
             parsed_png, err = parse_and_validate_png_bytes(png_bytes, max_pixels=MAX_DIFF_PIXELS)
             if parsed_png is None:
-                outcome_run = _finish_fail(
+                return finish(
                     "infra_error",
                     f"Driver returned invalid PNG screenshot: {err or 'malformed PNG'}",
                     data={"error_domain": "infra"},
                 )
-                return outcome_run
             try:
                 decode_parsed_png_rgba16(parsed_png, max_pixels=MAX_DIFF_PIXELS)
             except FabricError as dec_exc:
-                outcome_run = _finish_fail(
+                return finish(
                     "infra_error",
                     f"Driver returned undecodable PNG screenshot: {dec_exc.message}",
                     data={"error_domain": "infra"},
                 )
-                return outcome_run
 
         stage = "complete"
-        shot_sha = hashlib.sha256(png_bytes).hexdigest()
-        outcome_run = NodeVerifyRun(
-            run_id=run_id,
-            node_id=manifest.node_id,
-            backend=manifest.backend,
-            provenance=manifest.provenance,
-            ok=True,
-            status="ok",
-            stage=stage,
-            duration_ms=_elapsed_ms(),
-            device_name=plan.device_name,
-            platform=plan.platform,
-            preset=preset,
-            runtime=plan.runtime,
-            detail=(
-                f"Captured {parsed_png.width}x{parsed_png.height} screenshot on {manifest.node_id}"
-            ),
-            warnings=tuple(warnings),
-            screenshot_bytes=png_bytes,
-            screenshot_sha256=shot_sha,
-            cleanup_action="none",
+        return finish(
+            "ok",
+            f"Captured {parsed_png.width}x{parsed_png.height} screenshot on {manifest.node_id}",
+            screenshot=png_bytes,
             data={"width": parsed_png.width, "height": parsed_png.height},
         )
-        return outcome_run
     except MeshOperationError as exc:
-        status = "uncertain" if exc.outcome == "uncertain" else "infra_error"
-        if stage == "boot" and status == "uncertain":
+        uncertain = exc.outcome == "uncertain"
+        if stage == "boot" and uncertain:
             boot_uncertain = True
-        outcome_run = _finish_fail(
-            status,
-            exc.message,
-            data={
-                "code": exc.code,
-                "op_id": exc.op_id,
-                "outcome": exc.outcome,
-                "error_domain": "transport",
-            },
-        )
-        return outcome_run
+        return transport_failure(exc, uncertain)
     except (SimboxError, OSError, ValueError, RuntimeError) as exc:
         msg = exc.message if isinstance(exc, SimboxError) else (str(exc) or type(exc).__name__)
-        outcome_run = _finish_fail(_classify_stage_failure(stage, msg), msg)
-        return outcome_run
+        return finish(_classify_stage_failure(stage, msg), msg, data={})
     finally:
         # Authoritative cleanup ledger (runs even on KeyboardInterrupt unless keep_running=True).
         if boot_uncertain:
@@ -1011,7 +913,8 @@ def run_differential_verify(
     )
     if artifact is not None and plan.bundle_id is None:
         plan = replace(plan, bundle_id=artifact.bundle_id)
-    if plan.preset is None:
+    preset = plan.preset
+    if preset is None:
         raise FabricError("Missing resolved verification preset")
     resolved_artifact_id = artifact.artifact_id if artifact is not None else None
 
@@ -1038,51 +941,48 @@ def run_differential_verify(
     preflight_runs: list[NodeVerifyRun] = []
     policy_rejections: list[str] = []
 
-    if plan.target_node_ids:
-        for idx, nid in enumerate(plan.target_node_ids):
-            manifest = manifest_by_id.get(nid)
-            if manifest is None:
-                preflight_runs.append(
-                    NodeVerifyRun(
-                        run_id=_bounded_slug(f"run-{idx}-{nid}"),
-                        node_id=nid,
-                        backend=BackendKind.EXTERNAL_INTEROP,
-                        provenance=HardwareProvenance.EXTERNAL_PROVIDER,
-                        ok=False,
-                        status="env_mismatch",
-                        stage="preflight",
-                        duration_ms=0.0,
-                        device_name=plan.device_name,
-                        platform=plan.platform,
-                        preset=plan.preset,
-                        runtime=plan.runtime,
-                        detail=f"Requested target node {nid!r} is not enrolled or discovered",
-                    )
-                )
+    def preflight_failure(
+        index: int | str,
+        node_id: str,
+        detail: str,
+        manifest: NodeCapabilityManifest | None = None,
+        status: str = "env_mismatch",
+    ) -> NodeVerifyRun:
+        return NodeVerifyRun(
+            run_id=_bounded_slug(f"run-{index}-{node_id}"),
+            node_id=node_id,
+            backend=manifest.backend if manifest is not None else BackendKind.EXTERNAL_INTEROP,
+            provenance=manifest.provenance
+            if manifest is not None
+            else HardwareProvenance.EXTERNAL_PROVIDER,
+            ok=False,
+            status=status,
+            stage="preflight",
+            duration_ms=0.0,
+            device_name=plan.device_name,
+            platform=plan.platform,
+            preset=preset,
+            runtime=plan.runtime,
+            detail=detail,
+        )
+
+    pinned = bool(plan.target_node_ids)
+    candidates = plan.target_node_ids or tuple(manifest_by_id)
+    # Explicit targets use zero-based indices. Automatic runs retain discovery numbering.
+    for idx, nid in enumerate(candidates, start=0 if pinned else 1):
+        manifest = manifest_by_id.get(nid)
+        status = "env_mismatch"
+        if manifest is None:
+            detail = f"Requested target node {nid!r} is not enrolled or discovered"
+        elif plan.target_backends and manifest.backend not in plan.target_backends:
+            if not pinned:
                 continue
-            if plan.target_backends and manifest.backend not in plan.target_backends:
-                preflight_runs.append(
-                    NodeVerifyRun(
-                        run_id=_bounded_slug(f"run-{idx}-{nid}"),
-                        node_id=nid,
-                        backend=manifest.backend,
-                        provenance=manifest.provenance,
-                        ok=False,
-                        status="env_mismatch",
-                        stage="preflight",
-                        duration_ms=0.0,
-                        device_name=plan.device_name,
-                        platform=plan.platform,
-                        preset=plan.preset,
-                        runtime=plan.runtime,
-                        detail=(
-                            f"Requested target node {nid!r} (backend={manifest.backend.value}) "
-                            "does not match target_backends filter"
-                        ),
-                    )
-                )
-                continue
-            eligible, reason, is_policy, fail_status = _evaluate_verify_candidate(
+            detail = (
+                f"Requested target node {nid!r} (backend={manifest.backend.value}) "
+                "does not match target_backends filter"
+            )
+        else:
+            eligible, reason, is_policy, status = _evaluate_verify_candidate(
                 manifest,
                 active_executors.get(nid),
                 router=router,
@@ -1090,79 +990,28 @@ def run_differential_verify(
                 plan=plan,
                 resolved_artifact_id=resolved_artifact_id,
             )
-            if not eligible:
-                if is_policy:
-                    policy_rejections.append(reason or f"policy violation on {nid!r}")
-                    continue
-                preflight_runs.append(
-                    NodeVerifyRun(
-                        run_id=_bounded_slug(f"run-{idx}-{nid}"),
-                        node_id=nid,
-                        backend=manifest.backend,
-                        provenance=manifest.provenance,
-                        ok=False,
-                        status=fail_status,
-                        stage="preflight",
-                        duration_ms=0.0,
-                        device_name=plan.device_name,
-                        platform=plan.platform,
-                        preset=plan.preset,
-                        runtime=plan.runtime,
-                        detail=reason or f"Node {nid!r} failed verification preflight",
-                    )
-                )
+            if eligible:
+                selected_manifests.append(manifest)
                 continue
-            selected_manifests.append(manifest)
-        if policy_rejections:
+            if is_policy:
+                policy_rejections.append(reason or f"policy violation on {nid!r}")
+                continue
+            detail = reason or f"Node {nid!r} failed verification preflight"
+        preflight_runs.append(preflight_failure(idx, nid, detail, manifest, status))
+
+    if not pinned and len(selected_manifests) >= 2:
+        preflight_runs.clear()
+    elif policy_rejections:
+        if pinned:
             raise PolicyViolationError(
                 f"Verification target node(s) rejected by policy: {'; '.join(policy_rejections)}",
                 hint="Update [policy] in simbox.toml or choose policy-compliant nodes.",
             )
-    else:
-        auto_rejected_runs: list[NodeVerifyRun] = []
-        for idx, manifest in enumerate(active_manifests, start=1):
-            if plan.target_backends and manifest.backend not in plan.target_backends:
-                continue
-            eligible, reason, is_policy, fail_status = _evaluate_verify_candidate(
-                manifest,
-                active_executors.get(manifest.node_id),
-                router=router,
-                requirements=verify_reqs,
-                plan=plan,
-                resolved_artifact_id=resolved_artifact_id,
-            )
-            if not eligible:
-                if is_policy:
-                    policy_rejections.append(reason or f"policy violation on {manifest.node_id!r}")
-                else:
-                    auto_rejected_runs.append(
-                        NodeVerifyRun(
-                            run_id=_bounded_slug(f"run-{idx}-{manifest.node_id}"),
-                            node_id=manifest.node_id,
-                            backend=manifest.backend,
-                            provenance=manifest.provenance,
-                            ok=False,
-                            status=fail_status,
-                            stage="preflight",
-                            duration_ms=0.0,
-                            device_name=plan.device_name,
-                            platform=plan.platform,
-                            preset=plan.preset,
-                            runtime=plan.runtime,
-                            detail=reason
-                            or f"Node {manifest.node_id!r} failed verification preflight",
-                        )
-                    )
-                continue
-            selected_manifests.append(manifest)
-        if len(selected_manifests) < 2 and policy_rejections:
-            raise PolicyViolationError(
-                "Insufficient policy-compliant nodes available for verification: "
-                + "; ".join(policy_rejections),
-                hint="Update [policy] in simbox.toml or enroll additional compliant nodes.",
-            )
-        if len(selected_manifests) < 2 and auto_rejected_runs:
-            preflight_runs.extend(auto_rejected_runs)
+        raise PolicyViolationError(
+            "Insufficient policy-compliant nodes available for verification: "
+            + "; ".join(policy_rejections),
+            hint="Update [policy] in simbox.toml or enroll additional compliant nodes.",
+        )
 
     selected_manifests.sort(key=_baseline_sort_key)
 
@@ -1176,20 +1025,10 @@ def run_differential_verify(
             )
         elif not any(r.node_id == plan.baseline_node_id for r in preflight_runs):
             preflight_runs.append(
-                NodeVerifyRun(
-                    run_id=_bounded_slug(f"run-base-{plan.baseline_node_id}"),
-                    node_id=plan.baseline_node_id,
-                    backend=BackendKind.EXTERNAL_INTEROP,
-                    provenance=HardwareProvenance.EXTERNAL_PROVIDER,
-                    ok=False,
-                    status="env_mismatch",
-                    stage="preflight",
-                    duration_ms=0.0,
-                    device_name=plan.device_name,
-                    platform=plan.platform,
-                    preset=plan.preset,
-                    runtime=plan.runtime,
-                    detail=f"Requested baseline node {plan.baseline_node_id!r} is unavailable",
+                preflight_failure(
+                    "base",
+                    plan.baseline_node_id,
+                    f"Requested baseline node {plan.baseline_node_id!r} is unavailable",
                 )
             )
     elif selected_manifests:
@@ -1215,23 +1054,12 @@ def run_differential_verify(
     elif len(selected_manifests) == 1 and not preflight_runs:
         only = selected_manifests[0]
         executed_runs.append(
-            NodeVerifyRun(
-                run_id=_bounded_slug(f"run-1-{only.node_id}"),
-                node_id=only.node_id,
-                backend=only.backend,
-                provenance=only.provenance,
-                ok=False,
-                status="env_mismatch",
-                stage="preflight",
-                duration_ms=0.0,
-                device_name=plan.device_name,
-                platform=plan.platform,
-                preset=plan.preset,
-                runtime=plan.runtime,
-                detail=(
-                    f"Only 1 verification-ready node found ({only.node_id!r}); "
-                    "at least 2 nodes are required for differential verification."
-                ),
+            preflight_failure(
+                1,
+                only.node_id,
+                f"Only 1 verification-ready node found ({only.node_id!r}); "
+                "at least 2 nodes are required for differential verification.",
+                only,
             )
         )
 
@@ -1266,24 +1094,12 @@ def run_differential_verify(
                         include_diff_png=plan.include_diff_png,
                     )
             except FabricError as cmp_exc:
-                executed_runs[idx] = NodeVerifyRun(
-                    run_id=cand.run_id,
-                    node_id=cand.node_id,
-                    backend=cand.backend,
-                    provenance=cand.provenance,
+                executed_runs[idx] = replace(
+                    cand,
                     ok=False,
                     status="infra_error",
                     stage="compare",
-                    duration_ms=cand.duration_ms,
-                    device_name=cand.device_name,
-                    platform=cand.platform,
-                    preset=cand.preset,
-                    runtime=cand.runtime,
                     detail=sanitize_detail(f"Screenshot comparison failed: {cmp_exc.message}"),
-                    warnings=cand.warnings,
-                    screenshot_bytes=cand.screenshot_bytes,
-                    screenshot_sha256=cand.screenshot_sha256,
-                    cleanup_action=cand.cleanup_action,
                     data={**cand.data, "error_domain": "infra"},
                 )
                 continue

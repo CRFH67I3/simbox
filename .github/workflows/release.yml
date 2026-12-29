@@ -43,7 +43,7 @@ jobs:
           for f in src/simbox/guest/*.sh; do
             bash -O compat32 -n "$f" || exit 1
           done
-          shellcheck install.sh src/simbox/guest/*.sh examples/physical-ios/android/build.sh examples/parity-probe/android/build.sh
+          shellcheck install.sh src/simbox/guest/*.sh examples/physical-ios/android/build.sh examples/parity-probe/android/build.sh examples/parity-probe/ios/build.sh
           pytest -n auto
 
       - name: Build sdist and wheel
@@ -139,7 +139,7 @@ jobs:
       - run: (cd dist && sha256sum -c SHA256SUMS.txt)
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           generate_release_notes: true
           body: |

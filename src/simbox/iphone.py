@@ -17,63 +17,34 @@ from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, Literal
 
 from simbox._png import MAX_PNG_FILE_BYTES, validate_png_file_with_identity
 from simbox.core.fs import (
     backup_regular_file_in_dir,
-    format_preserved_backup_location,
     open_dir_anchored,
     private_staging_dir,
-    resolve_verified_backup_dir,
     rollback_screenshot_commits,
     screenshot_dir_lock,
     verify_published_paths,
     verify_staged_identity,
 )
-from simbox.core.subproc import drain_stream_bounded, wait_proc_locked
 from simbox.core.validate import has_control_chars
 from simbox.errors import IphoneBridgeError, SshError
 from simbox.ssh import (
-    CONTROL_SOCKET_ERROR_MARKERS,
-    CONTROL_SOCKET_PATH_LIMIT,
     GUEST_TIMEOUT_GRACE_SECONDS,
     GUEST_WATCHDOG_ALLOWANCE_SECONDS,
     MAX_GUEST_SCRIPT_BYTES,
     MAX_GUEST_TIMEOUT_SECS,
     MAX_HOST_SSH_TIMEOUT_SECS,
     PRE_UNWEDGE_BUDGET_SECONDS,
-    UNSET,
-    WAIT_READY_AUTH_FAIL_THRESHOLD,
     GuestSshClient,
     SshConfig,
-    UnsetType,
-    candidate_control_dir_is_safe,
-    close_or_unlink_control_socket,
     close_ssh_masters_for_port,
-    control_dir_lock,
-    ensure_control_dir,
-    format_ssh_config_path,
-    is_control_socket_error,
-    iter_eligible_control_dirs,
-    open_verified_existing_control_dir,
     parse_tunnel_port_spec,
     render_ssh_config_entry,
-    resolve_control_path,
-    ssh_control_dir_candidates,
-    ssh_host_tag,
-    unlink_if_same_socket,
-    validate_control_persist,
     validate_local_path_raw,
-    validate_non_negative_float,
-    validate_optional_ssh_path,
-    validate_port,
-    validate_remote_path,
-    validate_ssh_config_path,
-    validate_ssh_host,
-    validate_ssh_user,
     validate_timeout_float,
-    validate_timeout_int,
     wrap_guest_timeout,
 )
 
@@ -117,16 +88,7 @@ _AMBIGUITY_DISPLAY_LIST_RE = re.compile(
     re.IGNORECASE,
 )
 
-_CONTROL_SOCKET_PATH_LIMIT = CONTROL_SOCKET_PATH_LIMIT
-_CONTROL_SOCKET_ERROR_MARKERS = CONTROL_SOCKET_ERROR_MARKERS
-_MAX_GUEST_SCRIPT_BYTES = MAX_GUEST_SCRIPT_BYTES
 _SIMCTL_LIST_TIMEOUT = 90.0  # Cold-boot simdiskimaged runtime mount can take ~35-45s
-_GUEST_TIMEOUT_GRACE_SECONDS = GUEST_TIMEOUT_GRACE_SECONDS
-_GUEST_WATCHDOG_ALLOWANCE_SECONDS = GUEST_WATCHDOG_ALLOWANCE_SECONDS
-_PRE_UNWEDGE_BUDGET_SECONDS = PRE_UNWEDGE_BUDGET_SECONDS
-_MAX_GUEST_TIMEOUT_SECS = MAX_GUEST_TIMEOUT_SECS
-_MAX_HOST_SSH_TIMEOUT_SECS = MAX_HOST_SSH_TIMEOUT_SECS
-_WAIT_READY_AUTH_FAIL_THRESHOLD = WAIT_READY_AUTH_FAIL_THRESHOLD
 _VALID_POSTURES: frozenset[str] = frozenset({"folded", "unfolded", "both"})
 _MAX_POSTURE_SETTLE_SECONDS = 30.0
 _DEFAULT_POSTURE_SETTLE_SECONDS = 1.0
@@ -139,43 +101,6 @@ _SIMCTL_DIRECT_BIN = (
 )
 _DEVICE_HUB_APP_PATH = "/Applications/Xcode.app/Contents/Applications/DeviceHub.app"
 _SIMULATOR_APP_PATH = "/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app"
-
-# Backward-compatible aliases for tests & legacy callers.
-_has_control_chars = has_control_chars
-_validate_local_path_raw = validate_local_path_raw
-_validate_ssh_config_path = validate_ssh_config_path
-_format_ssh_config_path = format_ssh_config_path
-_validate_ssh_host = validate_ssh_host
-_validate_ssh_user = validate_ssh_user
-_validate_port = validate_port
-_validate_timeout_int = validate_timeout_int
-_validate_timeout_float = validate_timeout_float
-_validate_non_negative_float = validate_non_negative_float
-_validate_control_persist = validate_control_persist
-_validate_optional_ssh_path = validate_optional_ssh_path
-_validate_remote_path = validate_remote_path
-_ssh_control_dir_candidates = ssh_control_dir_candidates
-_ssh_host_tag = ssh_host_tag
-_candidate_control_dir_is_safe = candidate_control_dir_is_safe
-_iter_eligible_control_dirs = iter_eligible_control_dirs
-_open_verified_existing_control_dir = open_verified_existing_control_dir
-_resolve_control_path = resolve_control_path
-_ensure_control_dir = ensure_control_dir
-_is_control_socket_error = is_control_socket_error
-_control_dir_lock = control_dir_lock
-_unlink_if_same_socket = unlink_if_same_socket
-_close_or_unlink_control_socket = close_or_unlink_control_socket
-_wrap_guest_timeout = wrap_guest_timeout
-_drain_stream_bounded = drain_stream_bounded
-_wait_proc_locked = wait_proc_locked
-_open_dir_anchored = open_dir_anchored
-_screenshot_dir_lock = screenshot_dir_lock
-_verify_staged_identity = verify_staged_identity
-_resolve_verified_backup_dir = resolve_verified_backup_dir
-_format_preserved_backup_location = format_preserved_backup_location
-_verify_published_paths = verify_published_paths
-_UnsetType = UnsetType
-_UNSET = UNSET
 
 
 def _backup_regular_file_in_dir(
@@ -252,37 +177,27 @@ _XCODE_VER_SHELL_SNIPPET = (
     "fi; "
 )
 
-_ENV_PROBE_CMD = (
-    "printf 'MACOS_VERSION=%s\\n' \"$(sw_vers -productVersion 2>/dev/null || true)\"; "
-    "printf 'MACOS_BUILD=%s\\n' \"$(sw_vers -buildVersion 2>/dev/null || true)\"; "
-    "printf 'ARCH=%s\\n' \"$(uname -m 2>/dev/null || true)\"; "
-    + _XCODE_VER_SHELL_SNIPPET
-    + "printf 'XCODE_VERSION=%s\\n' \"$XCODE_VER\"; "
-    + f"if RUNTIMES_OUT=$({_simctl_cmd('list runtimes --json')} 2>/dev/null); then "
-    "printf 'SIMCTL_AVAILABLE=1\\n'; "
-    "printf 'RUNTIMES_JSON_BEGIN\\n'; "
-    "printf '%s\\n' \"$RUNTIMES_OUT\"; "
-    "printf 'RUNTIMES_JSON_END\\n'; "
-    "else "
-    "printf 'SIMCTL_AVAILABLE=0\\n'; "
-    "fi"
-)
 
-_ENV_AND_DEVICES_PROBE_CMD = (
-    "printf 'MACOS_VERSION=%s\\n' \"$(sw_vers -productVersion 2>/dev/null || true)\"; "
-    "printf 'MACOS_BUILD=%s\\n' \"$(sw_vers -buildVersion 2>/dev/null || true)\"; "
-    "printf 'ARCH=%s\\n' \"$(uname -m 2>/dev/null || true)\"; "
-    + _XCODE_VER_SHELL_SNIPPET
-    + "printf 'XCODE_VERSION=%s\\n' \"$XCODE_VER\"; "
-    + f"if SIMCTL_OUT=$({_simctl_cmd('list --json')} 2>/dev/null); then "
-    "printf 'SIMCTL_AVAILABLE=1\\n'; "
-    "printf 'SIMCTL_JSON_BEGIN\\n'; "
-    "printf '%s\\n' \"$SIMCTL_OUT\"; "
-    "printf 'SIMCTL_JSON_END\\n'; "
-    "else "
-    "printf 'SIMCTL_AVAILABLE=0\\n'; "
-    "fi"
-)
+def _env_probe_cmd(label: str, query: str) -> str:
+    return (
+        "printf 'MACOS_VERSION=%s\\n' \"$(sw_vers -productVersion 2>/dev/null || true)\"; "
+        "printf 'MACOS_BUILD=%s\\n' \"$(sw_vers -buildVersion 2>/dev/null || true)\"; "
+        "printf 'ARCH=%s\\n' \"$(uname -m 2>/dev/null || true)\"; "
+        f"{_XCODE_VER_SHELL_SNIPPET}"
+        "printf 'XCODE_VERSION=%s\\n' \"$XCODE_VER\"; "
+        f"if {label}_OUT=$({_simctl_cmd(query)} 2>/dev/null); then "
+        "printf 'SIMCTL_AVAILABLE=1\\n'; "
+        f"printf '{label}_JSON_BEGIN\\n'; "
+        f"printf '%s\\n' \"${label}_OUT\"; "
+        f"printf '{label}_JSON_END\\n'; "
+        "else "
+        "printf 'SIMCTL_AVAILABLE=0\\n'; "
+        "fi"
+    )
+
+
+_ENV_PROBE_CMD = _env_probe_cmd("RUNTIMES", "list runtimes --json")
+_ENV_AND_DEVICES_PROBE_CMD = _env_probe_cmd("SIMCTL", "list --json")
 
 
 def validate_udid(udid: str) -> str:
@@ -324,7 +239,7 @@ def validate_display_selector(display: str) -> str:
         or not display
         or display.startswith("-")
         or ".." in display
-        or _has_control_chars(display)
+        or has_control_chars(display)
         or not _DISPLAY_SELECTOR_RE.match(display)
     ):
         raise IphoneBridgeError(
@@ -393,117 +308,53 @@ def parse_simctl_io_displays(output: str) -> list[SimulatorDisplay]:
         return []
 
     lines = output.splitlines()
-    has_connected_screens_header = any(line.strip() == "Connected Screens:" for line in lines)
+    start = next((i for i, line in enumerate(lines) if line.strip() == "Connected Screens:"), None)
+    section_indent = 0
+    if start is not None:
+        header = lines[start]
+        section_indent = len(header) - len(header.lstrip(" \t"))
+        del lines[: start + 1]
 
-    raw_blocks: list[tuple[str, str, dict[str, str]]] = []
-    in_screens = not has_connected_screens_header
-    section_indent: int | None = None
-    cur_header_indent: int | None = None
-    cur_id: str | None = None
-    cur_name: str | None = None
-    cur_fields: dict[str, str] = {}
-
-    def _flush() -> None:
-        nonlocal cur_id, cur_name, cur_fields
-        if cur_id is not None and cur_name is not None:
-            raw_blocks.append((cur_id, cur_name, cur_fields))
-        cur_id = None
-        cur_name = None
-        cur_fields = {}
-
-    for raw_line in lines:
-        line = raw_line.rstrip("\r\n")
+    blocks: list[tuple[str, str, dict[str, str]]] = []
+    header_indent: int | None = None
+    for line in lines:
         stripped = line.strip()
         if not stripped:
             continue
         indent = len(line) - len(line.lstrip(" \t"))
-
-        if not in_screens:
-            if stripped == "Connected Screens:":
-                in_screens = True
-                section_indent = indent
-            continue
-
-        if section_indent is not None and indent < section_indent:
-            _flush()
+        if indent < section_indent:
             break
-
         if ":" not in line:
             continue
-
-        if cur_header_indent is None or indent <= cur_header_indent:
-            hdr = _SCREEN_HEADER_RE.match(stripped)
-            if hdr:
-                _flush()
-                cur_id = hdr.group(1)
-                cur_name = hdr.group(2).strip()
-                cur_header_indent = indent
-                continue
-            if stripped.endswith(":") and (
-                (section_indent is None and indent == 0)
-                or (section_indent is not None and indent <= section_indent)
-            ):
-                _flush()
+        if header_indent is None or indent <= header_indent:
+            if hdr := _SCREEN_HEADER_RE.match(stripped):
+                blocks.append((hdr[1], hdr[2].strip(), {}))
+                header_indent = indent
+            elif stripped.endswith(":") and indent <= section_indent:
                 break
-            continue
+        elif kv := _SCREEN_KV_RE.match(line):
+            blocks[-1][2][kv[1].strip()] = kv[2].strip()
 
-        if cur_id is None:
-            continue
-
-        kv = _SCREEN_KV_RE.match(line)
-        if kv:
-            key = kv.group(1).strip()
-            val = kv.group(2).strip()
-            cur_fields[key] = val
-
-    _flush()
-
-    displays: list[SimulatorDisplay] = []
-    integrated_idx = 0
-    for hdr_id, hdr_name, fields in raw_blocks:
-        screen_id = fields.get("Screen ID", "").strip() or hdr_id
-        name = fields.get("Name", "").strip() or hdr_name
-        device_name = fields.get("Device Name", "").strip()
-        screen_type = fields.get("Screen Type", "").strip() or "Unknown"
-
-        width = 0
-        height = 0
-        pixel_raw = fields.get("Pixel Size", "").strip()
-        pixel_match = _PIXEL_SIZE_RE.match(pixel_raw)
-        if pixel_match:
-            width = int(pixel_match.group(1))
-            height = int(pixel_match.group(2))
-
-        scale: int | None = None
-        scale_raw = fields.get("Preferred UI Scale", "").strip()
-        if scale_raw.isascii() and scale_raw.isdigit():
-            parsed_scale = int(scale_raw)
-            if parsed_scale > 0:
-                scale = parsed_scale
-
-        colorspace = fields.get("Colorspace", "").strip() or None
-        unique_id = fields.get("Unique ID", "").strip() or None
-
-        role: str | None = None
-        if screen_type.lower() == "integrated":
-            if integrated_idx == 0:
-                role = "cover"
-            elif integrated_idx == 1:
-                role = "inner"
-            integrated_idx += 1
-
+    displays = []
+    roles = iter(("cover", "inner"))
+    for screen_id, name, fields in blocks:
+        screen_type = fields.get("Screen Type") or "Unknown"
+        pixels = _PIXEL_SIZE_RE.match(fields.get("Pixel Size", ""))
+        width, height = (int(pixels[1]), int(pixels[2])) if pixels else (0, 0)
+        scale = fields.get("Preferred UI Scale", "")
+        parsed_scale = int(scale) if scale.isascii() and scale.isdigit() else 0
         displays.append(
             SimulatorDisplay(
-                screen_id=screen_id,
-                name=name,
-                device_name=device_name,
+                screen_id=fields.get("Screen ID") or screen_id,
+                name=fields.get("Name") or name,
+                device_name=fields.get("Device Name", ""),
                 screen_type=screen_type,
                 width=width,
                 height=height,
-                scale=scale,
-                colorspace=colorspace,
-                unique_id=unique_id,
-                role=role,
+                scale=parsed_scale or None,
+                colorspace=fields.get("Colorspace") or None,
+                unique_id=fields.get("Unique ID") or None,
+                role=next(roles, None) if screen_type.lower() == "integrated" else None,
             )
         )
     return displays
@@ -557,14 +408,25 @@ class GuestEnvironmentInfo:
 
 def parse_simctl_devices(json_text: str) -> list[SimulatorDevice]:
     """Parse `xcrun simctl list devices --json` output into SimulatorDevice objects."""
+    return _devices(_simctl_json(json_text))
+
+
+def _simctl_json(json_text: str) -> object:
     try:
-        payload = json.loads(json_text)
+        return json.loads(json_text)
     except (ValueError, RecursionError) as exc:
         raise IphoneBridgeError(
             f"Malformed JSON from 'xcrun simctl list devices': {exc}",
             hint="Check the guest command output and retry the simulator probe.",
         ) from exc
 
+
+def _field(item: dict[str, Any], key: str) -> str:
+    value = item.get(key)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _devices(payload: object) -> list[SimulatorDevice]:
     if not isinstance(payload, dict) or not isinstance(payload.get("devices"), dict):
         raise IphoneBridgeError(
             "Unexpected 'xcrun simctl list devices --json' structure: missing 'devices' object"
@@ -577,37 +439,15 @@ def parse_simctl_devices(json_text: str) -> list[SimulatorDevice]:
         for item in raw_list:
             if not isinstance(item, dict):
                 continue
-            raw_udid = item.get("udid")
-            raw_name = item.get("name")
-            if not isinstance(raw_udid, str) or not isinstance(raw_name, str):
-                continue
-            udid = raw_udid.strip()
-            name = raw_name.strip()
+            udid = _field(item, "udid")
+            name = _field(item, "name")
             if not udid or not name:
                 continue
-            raw_state = item.get("state")
-            stripped_state = raw_state.strip() if isinstance(raw_state, str) else ""
-            state = stripped_state or "Unknown"
-            raw_available = item.get("isAvailable")
-            if isinstance(raw_available, bool):
-                is_available = raw_available
-            elif raw_available is None:
-                raw_availability = item.get("availability")
-                avail_str = (
-                    raw_availability.strip().lower() if isinstance(raw_availability, str) else ""
-                )
-                is_available = avail_str in {"(available)", "available"}
-            else:
-                is_available = False
-            devices.append(
-                SimulatorDevice(
-                    udid=udid,
-                    name=name,
-                    state=state,
-                    runtime=str(runtime),
-                    is_available=is_available,
-                )
-            )
+            state = _field(item, "state") or "Unknown"
+            available = item.get("isAvailable")
+            if available is None:
+                available = _field(item, "availability").lower() in {"(available)", "available"}
+            devices.append(SimulatorDevice(udid, name, state, str(runtime), available is True))
     return devices
 
 
@@ -618,6 +458,10 @@ def _extract_runtime_names(runtimes_json: str) -> list[str]:
         parsed = json.loads(runtimes_json)
     except (ValueError, RecursionError):
         return []
+    return _runtime_names(parsed)
+
+
+def _runtime_names(parsed: object) -> list[str]:
     raw_runtimes = parsed.get("runtimes", []) if isinstance(parsed, dict) else []
     if not isinstance(raw_runtimes, list):
         return []
@@ -661,84 +505,54 @@ def parse_guest_environment(output: str) -> GuestEnvironmentInfo:
             runtimes=runtimes,
         )
 
-    kv: dict[str, str] = {}
-    in_runtimes = False
-    runtime_lines: list[str] = []
-    for line in output.splitlines():
-        if line == "RUNTIMES_JSON_BEGIN":
-            in_runtimes = True
-            continue
-        if line == "RUNTIMES_JSON_END":
-            in_runtimes = False
-            continue
-        if in_runtimes:
-            runtime_lines.append(line)
-            continue
-        if "=" in line:
-            key, value = line.split("=", 1)
-            kv[key.strip()] = value.strip()
-
-    if "MACOS_VERSION" not in kv and "ARCH" not in kv:
-        raise IphoneBridgeError("Unrecognized guest environment probe output")
-
-    xcode_ver = kv.get("XCODE_VERSION") or None
-    simctl_available = kv.get("SIMCTL_AVAILABLE") == "1"
-    runtimes = _extract_runtime_names("\n".join(runtime_lines)) if simctl_available else []
-
-    return GuestEnvironmentInfo(
-        macos_version=kv.get("MACOS_VERSION", ""),
-        macos_build=kv.get("MACOS_BUILD", ""),
-        arch=kv.get("ARCH", ""),
-        xcode_version=xcode_ver,
-        simctl_available=simctl_available,
-        runtimes=runtimes,
-    )
+    return _parse_probe(output, "RUNTIMES")[0]
 
 
 def parse_guest_environment_and_devices(
     output: str,
 ) -> tuple[GuestEnvironmentInfo, list[SimulatorDevice]]:
     """Parse compound guest probe output (metadata + `xcrun simctl list --json`)."""
-    stripped = output.strip()
-    if not stripped:
+    if not output.strip():
         raise IphoneBridgeError("Guest environment probe returned empty output")
+    return _parse_probe(output, "SIMCTL")
 
+
+def _parse_probe(output: str, label: str) -> tuple[GuestEnvironmentInfo, list[SimulatorDevice]]:
+    begin, end = f"{label}_JSON_BEGIN", f"{label}_JSON_END"
     kv: dict[str, str] = {}
-    in_simctl = False
-    simctl_lines: list[str] = []
+    lines = []
+    in_json = False
     for line in output.splitlines():
-        if line == "SIMCTL_JSON_BEGIN":
-            in_simctl = True
-            continue
-        if line == "SIMCTL_JSON_END":
-            in_simctl = False
-            continue
-        if in_simctl:
-            simctl_lines.append(line)
-            continue
-        if "=" in line:
+        if line == begin:
+            in_json = True
+        elif line == end:
+            in_json = False
+        elif in_json:
+            lines.append(line)
+        elif "=" in line:
             key, value = line.split("=", 1)
             kv[key.strip()] = value.strip()
 
     if "MACOS_VERSION" not in kv and "ARCH" not in kv:
         raise IphoneBridgeError("Unrecognized guest environment probe output")
 
-    xcode_ver = kv.get("XCODE_VERSION") or None
-    simctl_available = kv.get("SIMCTL_AVAILABLE") == "1"
-    if simctl_available:
-        simctl_json = "\n".join(simctl_lines)
-        runtimes = _extract_runtime_names(simctl_json)
-        devices = parse_simctl_devices(simctl_json)
-    else:
-        runtimes = []
-        devices = []
-
+    available = kv.get("SIMCTL_AVAILABLE") == "1"
+    runtimes: list[str] = []
+    devices: list[SimulatorDevice] = []
+    if available:
+        raw = "\n".join(lines)
+        if label == "SIMCTL":
+            payload = _simctl_json(raw)
+            runtimes = _runtime_names(payload)
+            devices = _devices(payload)
+        else:
+            runtimes = _extract_runtime_names(raw)
     env = GuestEnvironmentInfo(
         macos_version=kv.get("MACOS_VERSION", ""),
         macos_build=kv.get("MACOS_BUILD", ""),
         arch=kv.get("ARCH", ""),
-        xcode_version=xcode_ver,
-        simctl_available=simctl_available,
+        xcode_version=kv.get("XCODE_VERSION") or None,
+        simctl_available=available,
         runtimes=runtimes,
     )
     return env, devices
@@ -907,30 +721,6 @@ def _write_app_bundle_tar_stream(
         raise IphoneBridgeError(f"Failed to package app bundle {resolved_root}: {exc}") from exc
 
 
-def _pack_app_bundle_tar(bundle_root: Path, tar_path: Path, *, validated: bool = False) -> None:
-    """Package a validated .app directory into a tar archive rooted strictly at 'app.app/'."""
-    import tarfile
-
-    try:
-        resolved_root = bundle_root.resolve()
-    except OSError as exc:
-        raise IphoneBridgeError(f"Failed to resolve app bundle {bundle_root}: {exc}") from exc
-
-    completed = False
-    try:
-        with tar_path.open("wb") as fh:
-            _write_app_bundle_tar_stream(resolved_root, fh)
-        completed = True
-    except IphoneBridgeError:
-        raise
-    except (OSError, tarfile.TarError) as exc:
-        raise IphoneBridgeError(f"Failed to package app bundle {bundle_root}: {exc}") from exc
-    finally:
-        if not completed:
-            with contextlib.suppress(OSError):
-                tar_path.unlink(missing_ok=True)
-
-
 _TUNNEL_PORT_SPEC_RE = re.compile(r"^([0-9]{1,5})(?::([0-9]{1,5}))?\Z")
 _DEVICE_NORM_RE = re.compile(r"[\s_-]+")
 _IPAD_SIZE_ALIASES: dict[str, str] = {
@@ -960,6 +750,56 @@ def _format_device_candidates(devices: Sequence[SimulatorDevice]) -> str:
     return ", ".join(f"{dev.name} ({dev.udid})" for dev in devices[:6])
 
 
+def _match_simulator(
+    available: Sequence[SimulatorDevice], requested: str, prefer_booted: bool
+) -> SimulatorDevice | None:
+    lowered = requested.lower()
+    for dev in available:
+        if dev.udid.lower() == lowered:
+            return dev
+
+    def pick(matches: list[SimulatorDevice], *, rank_ipads: bool = False) -> SimulatorDevice:
+        if len(matches) == 1:
+            return matches[0]
+        if prefer_booted:
+            booted = [dev for dev in matches if dev.state.lower() == "booted"]
+            if len(booted) == 1:
+                return booted[0]
+        if rank_ipads:
+            # Prefer a base model, then the newest generation. Resolve ties as usual.
+            base = [dev for dev in matches if "(16gb)" not in dev.name.lower()]
+            ranked = [(_device_version_sort_key(dev.name), dev) for dev in base or matches]
+            newest = max(key for key, _ in ranked)
+            return pick([dev for key, dev in ranked if key == newest])
+        raise IphoneBridgeError(
+            f"Ambiguous simulator name {requested!r} matches {len(matches)} devices: "
+            f"{_format_device_candidates(matches)}",
+            hint="Pass an explicit simulator UDID instead of its name.",
+        )
+
+    if exact := [dev for dev in available if dev.name == requested]:
+        return pick(exact)
+    if folded := [dev for dev in available if dev.name.lower() == lowered]:
+        return pick(folded)
+    key = _normalize_device_key(requested)
+    if normalized := [dev for dev in available if _normalize_device_key(dev.name) == key]:
+        return pick(normalized)
+    if alias := _EXACT_DEVICE_ALIASES.get(key):
+        named = [dev for dev in available if dev.name.lower() == alias.lower()]
+        if named:
+            return pick(named)
+    if size := _IPAD_SIZE_ALIASES.get(key):
+        sized = [
+            dev for dev in available if "ipad" in dev.name.lower() and size in dev.name.lower()
+        ]
+        if sized:
+            for model in ("ipad pro", "ipad air"):
+                if tier := [dev for dev in sized if model in dev.name.lower()]:
+                    return pick(tier, rank_ipads=True)
+            return pick(sized, rank_ipads=True)
+    return None
+
+
 def resolve_simulator_device(
     devices: Sequence[SimulatorDevice],
     requested: str | None,
@@ -982,136 +822,43 @@ def resolve_simulator_device(
         raise IphoneBridgeError("Simulator target must be a non-empty UDID, 'booted', or name")
 
     available = [dev for dev in devices if dev.is_available]
-    if not available:
-        if requested is not None and requested != "booted":
-            req_lower = requested.lower()
-            unavailable = [
-                dev
-                for dev in devices
-                if dev.name.lower() == req_lower or dev.udid.lower() == req_lower
-            ]
-            if unavailable:
-                raise IphoneBridgeError(
-                    f"Simulator {requested!r} exists but is marked unavailable",
-                    hint="Install the matching iOS Simulator runtime in Xcode.",
-                )
-        raise IphoneBridgeError(
-            "No available iOS Simulator devices found on guest",
-            hint="Install an iOS Simulator runtime in Xcode and run 'simbox vm bootstrap <VM>'.",
-        )
-
-    if requested is not None:
-        if requested == "booted":
-            booted = [dev for dev in available if dev.state.lower() == "booted"]
-            if not booted:
-                raise IphoneBridgeError(
-                    "No currently booted iOS Simulator found",
-                    hint="Pass a specific device name/UDID or omit --device to auto-select.",
-                )
-            if len(booted) > 1:
-                raise IphoneBridgeError(
-                    f"Multiple booted iOS Simulators found: {_format_device_candidates(booted)}",
-                    hint="Pass an explicit simulator UDID with --device <UDID>.",
-                )
-            return booted[0]
-
-        requested_lower = requested.lower()
-        for dev in available:
-            if dev.udid.lower() == requested_lower:
-                return dev
-
-        def _pick_single(matches: list[SimulatorDevice], label: str) -> SimulatorDevice:
-            if len(matches) == 1:
-                return matches[0]
-            if prefer_booted:
-                booted = [dev for dev in matches if dev.state.lower() == "booted"]
-                if len(booted) == 1:
-                    return booted[0]
-            raise IphoneBridgeError(
-                f"Ambiguous simulator name {label!r} matches {len(matches)} devices: "
-                f"{_format_device_candidates(matches)}",
-                hint="Pass an explicit simulator UDID instead of its name.",
-            )
-
-        by_exact = [dev for dev in available if dev.name == requested]
-        if by_exact:
-            return _pick_single(by_exact, requested)
-
-        by_ci = [dev for dev in available if dev.name.lower() == requested_lower]
-        if by_ci:
-            return _pick_single(by_ci, requested)
-
-        norm_req = _normalize_device_key(requested)
-        by_norm = [dev for dev in available if _normalize_device_key(dev.name) == norm_req]
-        if by_norm:
-            return _pick_single(by_norm, requested)
-
-        exact_alias = _EXACT_DEVICE_ALIASES.get(norm_req)
-        if exact_alias is not None:
-            alias_matches = [dev for dev in available if dev.name.lower() == exact_alias.lower()]
-            if alias_matches:
-                return _pick_single(alias_matches, requested)
-
-        ipad_size = _IPAD_SIZE_ALIASES.get(norm_req)
-        if ipad_size is not None:
-            sized = [
-                dev
-                for dev in available
-                if "ipad" in dev.name.lower() and ipad_size in dev.name.lower()
-            ]
-            if sized:
-                pro_matches = [dev for dev in sized if "ipad pro" in dev.name.lower()]
-                tier = (
-                    pro_matches
-                    if pro_matches
-                    else [dev for dev in sized if "ipad air" in dev.name.lower()]
-                )
-                candidates = tier if tier else sized
-                if len(candidates) == 1:
-                    return candidates[0]
-                if prefer_booted:
-                    booted = [dev for dev in candidates if dev.state.lower() == "booted"]
-                    if len(booted) == 1:
-                        return booted[0]
-                # Prefer base (non-16GB) flagship model of the highest chip generation when unique.
-                base_tier = [dev for dev in candidates if "(16gb)" not in dev.name.lower()]
-                ranked_pool = base_tier if base_tier else candidates
-                max_key = max(_device_version_sort_key(dev.name) for dev in ranked_pool)
-                top_models = [
-                    dev for dev in ranked_pool if _device_version_sort_key(dev.name) == max_key
-                ]
-                return _pick_single(top_models, requested)
-
-        unavailable = [
-            dev
+    if requested is not None and requested != "booted":
+        match = _match_simulator(available, requested, prefer_booted) if available else None
+        if match is not None:
+            return match
+        lowered = requested.lower()
+        if any(
+            not dev.is_available and (dev.name.lower() == lowered or dev.udid.lower() == lowered)
             for dev in devices
-            if not dev.is_available
-            and (
-                dev.name == requested
-                or dev.name.lower() == requested_lower
-                or dev.udid.lower() == requested_lower
-            )
-        ]
-        if unavailable:
+        ):
             raise IphoneBridgeError(
                 f"Simulator {requested!r} exists but is marked unavailable",
                 hint="Install the matching iOS Simulator runtime in Xcode.",
             )
+        if available:
+            preview = ", ".join(sorted({dev.name for dev in available})[:6])
+            raise IphoneBridgeError(
+                f"No available iOS Simulator named {requested!r}",
+                hint=f"Available simulators: {preview}. Run 'simbox iphone list <VM>'.",
+            )
 
-        available_names = sorted({dev.name for dev in available})
-        preview = ", ".join(available_names[:6]) if available_names else "none"
+    if not available:
         raise IphoneBridgeError(
-            f"No available iOS Simulator named {requested!r}",
-            hint=f"Available simulators: {preview}. Run 'simbox iphone list <VM>'.",
+            "No available iOS Simulator devices found on guest",
+            hint="Install an iOS Simulator runtime in Xcode and run 'simbox vm bootstrap <VM>'.",
         )
-
-    booted_any = [dev for dev in available if dev.state.lower() == "booted"]
-    if len(booted_any) == 1:
-        return booted_any[0]
-    if len(booted_any) > 1:
+    booted = [dev for dev in available if dev.state.lower() == "booted"]
+    if len(booted) == 1:
+        return booted[0]
+    if booted:
         raise IphoneBridgeError(
-            f"Multiple booted iOS Simulators found: {_format_device_candidates(booted_any)}",
+            f"Multiple booted iOS Simulators found: {_format_device_candidates(booted)}",
             hint="Pass an explicit simulator UDID with --device <UDID>.",
+        )
+    if requested == "booted":
+        raise IphoneBridgeError(
+            "No currently booted iOS Simulator found",
+            hint="Pass a specific device name/UDID or omit --device to auto-select.",
         )
 
     if len(available) == 1:
@@ -1385,21 +1132,131 @@ def _is_guest_timeout_error(message: str) -> bool:
     return lowered.startswith("simbox: guest command timed out")
 
 
+def _screenshot_path(raw: Path, *, multiple: bool) -> Path:
+    action = (
+        "resolve screenshot output path" if multiple else "prepare screenshot output directory for"
+    )
+    try:
+        expanded = raw.expanduser()
+    except (OSError, RuntimeError) as exc:
+        raise IphoneBridgeError(f"Failed to {action} {raw}: {exc}") from exc
+    if os.path.islink(expanded):
+        raise IphoneBridgeError(f"Refusing symlinked screenshot output path: {expanded}")
+    name = expanded.name
+    if not name or name in {".", ".."} or "/" in name or "\\" in name:
+        raise IphoneBridgeError(f"Invalid screenshot output filename: {name!r}")
+    try:
+        return expanded.parent.resolve() / name
+    except (OSError, RuntimeError) as exc:
+        raise IphoneBridgeError(f"Failed to {action} {raw}: {exc}") from exc
+
+
+def _open_screenshot_dir(dest: Path, raw: Path) -> int:
+    try:
+        return open_dir_anchored(dest.parent, create=True, resolve=False)
+    except (OSError, RuntimeError) as exc:
+        raise IphoneBridgeError(
+            f"Failed to prepare screenshot output directory for {raw}: {exc}"
+        ) from exc
+
+
+def _inspect_screenshot(
+    dir_fd: int, path: Path, *, derived: bool = False, base: bool = False
+) -> None:
+    label = "target" if derived else "output path"
+    try:
+        mode = os.lstat(path.name, dir_fd=dir_fd).st_mode
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise IphoneBridgeError(f"Failed to inspect screenshot {label} {path}: {exc}") from exc
+    if stat.S_ISLNK(mode):
+        if derived:
+            raise IphoneBridgeError(f"Refusing to overwrite symlink screenshot target: {path}")
+        raise IphoneBridgeError(f"Refusing symlinked screenshot output path: {path}")
+    subject = "Derived screenshot target" if derived else "Screenshot output path"
+    if stat.S_ISDIR(mode):
+        raise IphoneBridgeError(f"{subject} must be a file path, not a directory: {path}")
+    if not base and not stat.S_ISREG(mode):
+        raise IphoneBridgeError(f"{subject} must be a regular file: {path}")
+
+
+class _ScreenshotBatch:
+    def __init__(self, dir_fd: int, parent: Path) -> None:
+        self.dir_fd = dir_fd
+        self.parent = parent
+        self.backups: list[str] = []
+        self.preserved: set[str] = set()
+
+    def publish[T](
+        self, stage_fd: int, staged: Sequence[tuple[T, Path, str, tuple[int, int, int, int, int]]]
+    ) -> list[tuple[T, Path]]:
+        captured: list[tuple[T, Path]] = []
+        commits: list[list[Any]] = []
+        fd = self.dir_fd
+        with screenshot_dir_lock(fd):
+            try:
+                for display, path, tmp, signature in staged:
+                    try:
+                        name = path.name
+                        candidate = f".simbox-bak-{os.getpid()}-{secrets.token_hex(6)}.tmp"
+                        original = _backup_regular_file_in_dir(fd, name, candidate, self.backups)
+                        backup = candidate if original is not None else None
+                        identity = verify_staged_identity(stage_fd, tmp, signature)
+                        # Record intent before rename. An interrupted rename may have succeeded.
+                        entry: list[Any] = [name, path, backup, original, identity, False]
+                        if backup is not None:
+                            self.preserved.add(backup)
+                        commits.append(entry)
+                        os.replace(tmp, name, src_dir_fd=stage_fd, dst_dir_fd=fd)
+                        entry[5] = True
+                    except OSError as exc:
+                        raise IphoneBridgeError(
+                            f"Failed to save screenshot to {path}: {exc}"
+                        ) from exc
+                    captured.append((display, path))
+                outputs = [(row[0], row[1], row[4]) for row in commits]
+                verify_published_paths(fd, self.parent, outputs)
+                self.preserved.clear()
+            except BaseException as exc:
+                _rollback_screenshot_commits(fd, self.parent, commits, self.preserved, exc)
+                raise
+        return captured
+
+    def cleanup(self) -> None:
+        for name in self.backups:
+            if name in self.preserved:
+                continue
+            try:
+                os.unlink(name, dir_fd=self.dir_fd)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.warning("Failed to remove screenshot backup %s: %s", self.parent / name, exc)
+
+
 class IphoneBridge:
     """Control iOS Simulator devices inside a macOS VM over SSH (`xcrun simctl`)."""
 
     def __init__(self, ssh: GuestSshClient) -> None:
         self.ssh = ssh
 
+    def _probe(self, command: str, timeout: float) -> str:
+        return self.ssh.run(
+            wrap_guest_timeout(command, timeout),
+            timeout=timeout + GUEST_TIMEOUT_GRACE_SECONDS,
+            retry_on_stale_mux=True,
+        ).stdout
+
+    def _run_guest(self, command: str, timeout: float) -> str:
+        return self.ssh.run(
+            wrap_guest_timeout(command, timeout), timeout=timeout + GUEST_TIMEOUT_GRACE_SECONDS
+        ).stdout
+
     def check_environment(self, *, timeout: float = _SIMCTL_LIST_TIMEOUT) -> GuestEnvironmentInfo:
         """Inspect macOS version, architecture, Xcode, and iOS Simulator runtimes."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        proc = self.ssh.run(
-            _wrap_guest_timeout(_ENV_PROBE_CMD, clean_timeout),
-            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-            retry_on_stale_mux=True,
-        )
-        return parse_guest_environment(proc.stdout)
+        timeout = validate_timeout_float(timeout, "timeout")
+        return parse_guest_environment(self._probe(_ENV_PROBE_CMD, timeout))
 
     def probe_environment_and_devices(
         self,
@@ -1407,23 +1264,21 @@ class IphoneBridge:
         timeout: float = _SIMCTL_LIST_TIMEOUT,
     ) -> tuple[GuestEnvironmentInfo, list[SimulatorDevice]]:
         """Collect guest macOS/Xcode environment and simulator device list in a single SSH call."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        proc = self.ssh.run(
-            _wrap_guest_timeout(_ENV_AND_DEVICES_PROBE_CMD, clean_timeout),
-            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-            retry_on_stale_mux=True,
-        )
-        return parse_guest_environment_and_devices(proc.stdout)
+        timeout = validate_timeout_float(timeout, "timeout")
+        return parse_guest_environment_and_devices(self._probe(_ENV_AND_DEVICES_PROBE_CMD, timeout))
 
     def list_devices(self, *, timeout: float = _SIMCTL_LIST_TIMEOUT) -> list[SimulatorDevice]:
         """List iOS Simulator devices on the macOS guest."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        proc = self.ssh.run(
-            _wrap_guest_timeout(_simctl_cmd("list devices --json"), clean_timeout),
-            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-            retry_on_stale_mux=True,
+        timeout = validate_timeout_float(timeout, "timeout")
+        return parse_simctl_devices(self._probe(_simctl_cmd("list devices --json"), timeout))
+
+    def _lookup_udid(self, target: str, timeout: float) -> str:
+        devices = (
+            self.list_devices()
+            if timeout == _SIMCTL_LIST_TIMEOUT
+            else self.list_devices(timeout=timeout)
         )
-        return parse_simctl_devices(proc.stdout)
+        return validate_udid(resolve_simulator_device(devices, target).udid)
 
     def _resolve_target(
         self,
@@ -1437,57 +1292,36 @@ class IphoneBridge:
         if _UUID_RE.match(target) or (target == "booted" and not resolve_booted):
             return validate_udid(target)
 
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        devices = (
-            self.list_devices()
-            if clean_timeout == _SIMCTL_LIST_TIMEOUT
-            else self.list_devices(timeout=clean_timeout)
-        )
-        resolved = resolve_simulator_device(devices, target)
-        return validate_udid(resolved.udid)
+        lookup = validate_timeout_float(max(_SIMCTL_LIST_TIMEOUT, timeout), "timeout")
+        return self._lookup_udid(target, lookup)
 
     def boot(self, target: str, *, timeout: float = 180.0) -> str:
         """Boot an iOS Simulator by UDID, exact name, or friendly device alias."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
-        raw_cmd = _simctl_cmd(f"boot {shlex.quote(udid)}")
+        return self._change_state(target, timeout, boot=True)
+
+    def shutdown(self, target: str, *, timeout: float = 60.0) -> str:
+        """Shut down an iOS Simulator by UDID, 'booted', name, or friendly alias."""
+        return self._change_state(target, timeout, boot=False)
+
+    def _change_state(self, target: str, timeout: float, *, boot: bool) -> str:
+        timeout = validate_timeout_float(timeout, "timeout")
+        udid = self._resolve_target(target, timeout=timeout)
+        action, state = ("boot", "booted") if boot else ("shutdown", "shutdown")
+        cmd = _simctl_cmd(f"{action} {shlex.quote(udid)}")
         try:
-            proc = self.ssh.run(
-                _wrap_guest_timeout(raw_cmd, clean_timeout),
-                timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-            )
-            return proc.stdout.strip() or f"Booted simulator {udid}"
+            output = self._run_guest(cmd, timeout).strip()
+            return output or f"{'Booted' if boot else 'Shut down'} simulator {udid}"
         except SshError as exc:
-            if "current state: booted" in exc.message.lower():
-                return f"Simulator {udid} is already booted"
+            if f"current state: {state}" in exc.message.lower():
+                return f"Simulator {udid} is already {'booted' if boot else 'shut down'}"
             raise
 
     def wait_booted(self, target: str, *, timeout: float = 120.0) -> str:
         """Wait until an iOS Simulator finishes booting (SpringBoard ready)."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
-        raw_cmd = _simctl_cmd(f"bootstatus {shlex.quote(udid)} -b")
-        proc = self.ssh.run(
-            _wrap_guest_timeout(raw_cmd, clean_timeout),
-            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-        )
-        return proc.stdout.strip() or f"Simulator {udid} boot completed"
-
-    def shutdown(self, target: str, *, timeout: float = 60.0) -> str:
-        """Shut down an iOS Simulator by UDID, 'booted', name, or friendly alias."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
-        raw_cmd = _simctl_cmd(f"shutdown {shlex.quote(udid)}")
-        try:
-            proc = self.ssh.run(
-                _wrap_guest_timeout(raw_cmd, clean_timeout),
-                timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-            )
-            return proc.stdout.strip() or f"Shut down simulator {udid}"
-        except SshError as exc:
-            if "current state: shutdown" in exc.message.lower():
-                return f"Simulator {udid} is already shut down"
-            raise
+        timeout = validate_timeout_float(timeout, "timeout")
+        udid = self._resolve_target(target, timeout=timeout)
+        cmd = _simctl_cmd(f"bootstatus {shlex.quote(udid)} -b")
+        return self._run_guest(cmd, timeout).strip() or f"Simulator {udid} boot completed"
 
     def unwedge_launchers(
         self,
@@ -1499,7 +1333,7 @@ class IphoneBridge:
         timeout: float = 30.0,
     ) -> UnwedgeResult:
         """Detect and reap wedged pre-exec `xpcproxy_sim` launchers blocking `runningboardd`."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        clean_timeout = validate_timeout_float(timeout, "timeout")
         clean_age = _validate_unwedge_int(
             min_age_seconds, "min_age_seconds", minimum=1, maximum=_MAX_UNWEDGE_AGE_SECONDS
         )
@@ -1510,7 +1344,7 @@ class IphoneBridge:
             raise IphoneBridgeError(f"include_daemons must be a boolean, got {include_daemons!r}")
         udid = self._resolve_target(
             target,
-            timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout),
+            timeout=clean_timeout,
             resolve_booted=True,
         )
         raw_cmd = _build_unwedge_shell_script(
@@ -1519,11 +1353,7 @@ class IphoneBridge:
             include_daemons=include_daemons,
             udid=udid,
         )
-        proc = self.ssh.run(
-            _wrap_guest_timeout(raw_cmd, clean_timeout),
-            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-        )
-        return parse_unwedge_output(proc.stdout, udid)
+        return parse_unwedge_output(self._run_guest(raw_cmd, clean_timeout), udid)
 
     def install_app(
         self,
@@ -1533,8 +1363,8 @@ class IphoneBridge:
         timeout: float = 300.0,
     ) -> str:
         """Upload a local simulator-built .app bundle directory, install via simctl, clean up."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        raw_path = _validate_local_path_raw(
+        clean_timeout = validate_timeout_float(timeout, "timeout")
+        raw_path = validate_local_path_raw(
             local_app_bundle, "app bundle path", err_cls=IphoneBridgeError
         )
         try:
@@ -1563,15 +1393,15 @@ class IphoneBridge:
 
         snapshot = _validate_app_bundle_tree(app_path)
 
-        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
+        udid = self._resolve_target(target, timeout=clean_timeout)
         remote_tmp = f"/tmp/simbox-app-{secrets.token_hex(8)}"  # noqa: S108  # remote macOS guest staging dir created with umask 077
         remote_bundle = f"{remote_tmp}/app.app"
         q_tmp = shlex.quote(remote_tmp)
         q_udid = shlex.quote(udid)
         q_bundle = shlex.quote(remote_bundle)
         cleanup_cmd = f"chmod -R -- u+w {q_tmp} 2>/dev/null || true; rm -rf -- {q_tmp}"
-        secs = min(_MAX_GUEST_TIMEOUT_SECS, max(1, math.ceil(clean_timeout)))
-        wrapped_install = _wrap_guest_timeout(
+        secs = min(MAX_GUEST_TIMEOUT_SECS, max(1, math.ceil(clean_timeout)))
+        wrapped_install = wrap_guest_timeout(
             _simctl_cmd(f"install {q_udid} {q_bundle}"),
             clean_timeout,
             secs_arg='"$_sbx_rem"',
@@ -1596,7 +1426,7 @@ class IphoneBridge:
             proc = self.ssh.run_stream_stdin(
                 cmd,
                 lambda stream: _write_app_bundle_tar_stream(app_path, stream, snapshot=snapshot),
-                timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+                timeout=clean_timeout + GUEST_TIMEOUT_GRACE_SECONDS,
             )
             return proc.stdout.strip() or f"Installed {input_path.name} on {udid}"
         except (SshError, IphoneBridgeError):
@@ -1612,41 +1442,20 @@ class IphoneBridge:
             raise
 
     def _resolve_action_target(
-        self,
-        target: str,
-        *,
-        timeout: float,
-        auto_unwedge: bool,
+        self, target: str, timeout: float, auto_unwedge: bool
     ) -> tuple[str, bool]:
-        """Resolve an action target, degrading gracefully on discovery failures for 'booted'."""
-        if target == "booted" and auto_unwedge:
-            lookup_timeout = min(_SIMCTL_LIST_TIMEOUT, timeout)
-            try:
-                devices = (
-                    self.list_devices()
-                    if lookup_timeout == _SIMCTL_LIST_TIMEOUT
-                    else self.list_devices(timeout=lookup_timeout)
-                )
-                resolved = resolve_simulator_device(devices, "booted")
-                return validate_udid(resolved.udid), True
-            except IphoneBridgeError as exc:
-                if "multiple booted" in exc.message.lower():
-                    raise
-                logger.warning(
-                    "Skipping auto-unwedge for 'booted': device discovery unavailable (%s)",
-                    exc.message,
-                )
-                return "booted", False
-            except SshError as exc:
-                logger.warning(
-                    "Skipping auto-unwedge for 'booted': device discovery failed (%s)",
-                    exc.message,
-                )
-                return "booted", False
-        return (
-            self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, timeout)),
-            auto_unwedge,
-        )
+        if target != "booted" or not auto_unwedge:
+            return self._resolve_target(target, timeout=timeout), auto_unwedge
+        try:
+            return self._lookup_udid("booted", min(_SIMCTL_LIST_TIMEOUT, timeout)), True
+        except (IphoneBridgeError, SshError) as exc:
+            if isinstance(exc, IphoneBridgeError) and "multiple booted" in exc.message.lower():
+                raise
+            reason = "unavailable" if isinstance(exc, IphoneBridgeError) else "failed"
+            logger.warning(
+                "Skipping auto-unwedge for 'booted': device discovery %s (%s)", reason, exc.message
+            )
+            return "booted", False
 
     def launch_app(
         self,
@@ -1658,77 +1467,7 @@ class IphoneBridge:
         auto_unwedge: bool = True,
     ) -> str:
         """Launch an installed app by bundle ID inside the target simulator."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        if not isinstance(auto_unwedge, bool):
-            raise IphoneBridgeError(f"auto_unwedge must be a boolean, got {auto_unwedge!r}")
-        clean_bundle = validate_bundle_id(bundle_id)
-        for arg in args:
-            if not isinstance(arg, str) or "\x00" in arg:
-                raise IphoneBridgeError(f"Invalid launch argument: {arg!r}")
-        udid, effective_unwedge = self._resolve_action_target(
-            target,
-            timeout=clean_timeout,
-            auto_unwedge=auto_unwedge,
-        )
-        simctl_args = " ".join(
-            [
-                "launch",
-                shlex.quote(udid),
-                shlex.quote(clean_bundle),
-                *(shlex.quote(arg) for arg in args),
-            ]
-        )
-        launch_cmd = _simctl_cmd(simctl_args)
-        wrapped_launch = _wrap_guest_timeout(launch_cmd, clean_timeout)
-        if effective_unwedge:
-            pre_budget = min(_PRE_UNWEDGE_BUDGET_SECONDS, max(1.0, clean_timeout))
-            pre_unwedge = _build_unwedge_shell_script(
-                min_age_seconds=_DEFAULT_UNWEDGE_MIN_AGE_SECONDS,
-                max_rss_kb=_DEFAULT_UNWEDGE_MAX_RSS_KB,
-                include_daemons=False,
-                udid=udid,
-            )
-            wrapped_pre = _wrap_guest_timeout(pre_unwedge, pre_budget)
-            remote_cmd = f"( {wrapped_pre} ) >/dev/null 2>&1 || true; {wrapped_launch}"
-            host_timeout = min(
-                _MAX_HOST_SSH_TIMEOUT_SECS,
-                clean_timeout
-                + pre_budget
-                + _GUEST_TIMEOUT_GRACE_SECONDS
-                + (2.0 * _GUEST_WATCHDOG_ALLOWANCE_SECONDS),
-            )
-        else:
-            remote_cmd = wrapped_launch
-            host_timeout = clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS
-
-        try:
-            proc = self.ssh.run(remote_cmd, timeout=host_timeout)
-            return proc.stdout.strip()
-        except SshError as exc:
-            if not (effective_unwedge and _is_guest_timeout_error(exc.message)):
-                raise
-            try:
-                recovered = self.unwedge_launchers(
-                    udid,
-                    min_age_seconds=10,
-                    include_daemons=True,
-                    timeout=min(30.0, clean_timeout),
-                )
-            except (SshError, IphoneBridgeError):
-                raise exc from None
-            if not recovered.killed_pids:
-                raise
-            logger.info(
-                "Cleared %d wedged xpcproxy_sim launcher(s) on %s; retrying launch of %s",
-                len(recovered.killed_pids),
-                udid,
-                clean_bundle,
-            )
-            proc = self.ssh.run(
-                wrapped_launch,
-                timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-            )
-            return proc.stdout.strip()
+        return self._action("launch", target, bundle_id, args, timeout, auto_unwedge)
 
     def open_url(
         self,
@@ -1739,84 +1478,86 @@ class IphoneBridge:
         auto_unwedge: bool = True,
     ) -> str:
         """Open an HTTP/HTTPS/Expo/custom-scheme URL in the target simulator."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        return self._action("openurl", target, url, (), timeout, auto_unwedge)
+
+    def _action(
+        self,
+        verb: Literal["launch", "openurl"],
+        target: str,
+        value: str,
+        args: Sequence[str],
+        timeout: float,
+        auto_unwedge: bool,
+    ) -> str:
+        timeout = validate_timeout_float(timeout, "timeout")
         if not isinstance(auto_unwedge, bool):
             raise IphoneBridgeError(f"auto_unwedge must be a boolean, got {auto_unwedge!r}")
-        clean_url = validate_open_url(url)
-        udid, effective_unwedge = self._resolve_action_target(
-            target,
-            timeout=clean_timeout,
-            auto_unwedge=auto_unwedge,
-        )
-        open_cmd = _simctl_cmd(f"openurl {shlex.quote(udid)} {shlex.quote(clean_url)}")
-        wrapped_open = _wrap_guest_timeout(open_cmd, clean_timeout)
-        if effective_unwedge:
-            pre_budget = min(_PRE_UNWEDGE_BUDGET_SECONDS, max(1.0, clean_timeout))
-            pre_unwedge = _build_unwedge_shell_script(
-                min_age_seconds=_DEFAULT_UNWEDGE_MIN_AGE_SECONDS,
-                max_rss_kb=_DEFAULT_UNWEDGE_MAX_RSS_KB,
-                include_daemons=False,
-                udid=udid,
-            )
-            wrapped_pre = _wrap_guest_timeout(pre_unwedge, pre_budget)
-            remote_cmd = f"( {wrapped_pre} ) >/dev/null 2>&1 || true; {wrapped_open}"
-            host_timeout = min(
-                _MAX_HOST_SSH_TIMEOUT_SECS,
-                clean_timeout
-                + pre_budget
-                + _GUEST_TIMEOUT_GRACE_SECONDS
-                + (2.0 * _GUEST_WATCHDOG_ALLOWANCE_SECONDS),
-            )
+        if verb == "launch":
+            value = validate_bundle_id(value)
+            for arg in args:
+                if not isinstance(arg, str) or "\x00" in arg:
+                    raise IphoneBridgeError(f"Invalid launch argument: {arg!r}")
         else:
-            remote_cmd = wrapped_open
-            host_timeout = clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS
+            value = validate_open_url(value)
+        udid, unwedge = self._resolve_action_target(target, timeout, auto_unwedge)
+        command = _simctl_cmd(shlex.join([verb, udid, value, *args]))
+        wrapped = wrap_guest_timeout(command, timeout)
+        action_timeout = timeout + GUEST_TIMEOUT_GRACE_SECONDS
+        remote_cmd, host_timeout = wrapped, action_timeout
+        if unwedge:
+            pre_budget = min(PRE_UNWEDGE_BUDGET_SECONDS, max(1.0, timeout))
+            pre = wrap_guest_timeout(_build_unwedge_shell_script(udid=udid), pre_budget)
+            remote_cmd = f"( {pre} ) >/dev/null 2>&1 || true; {wrapped}"
+            host_timeout = min(
+                MAX_HOST_SSH_TIMEOUT_SECS,
+                timeout
+                + pre_budget
+                + GUEST_TIMEOUT_GRACE_SECONDS
+                + (2.0 * GUEST_WATCHDOG_ALLOWANCE_SECONDS),
+            )
 
         try:
-            proc = self.ssh.run(remote_cmd, timeout=host_timeout)
-            return proc.stdout.strip() or f"Opened {clean_url} on {udid}"
+            output = self.ssh.run(remote_cmd, timeout=host_timeout).stdout.strip()
         except SshError as exc:
-            if not (effective_unwedge and _is_guest_timeout_error(exc.message)):
+            if not (unwedge and _is_guest_timeout_error(exc.message)):
                 raise
             try:
                 recovered = self.unwedge_launchers(
                     udid,
                     min_age_seconds=10,
                     include_daemons=True,
-                    timeout=min(30.0, clean_timeout),
+                    timeout=min(30.0, timeout),
                 )
             except (SshError, IphoneBridgeError):
                 raise exc from None
             if not recovered.killed_pids:
                 raise
             logger.info(
-                "Cleared %d wedged xpcproxy_sim launcher(s) on %s; retrying openurl",
+                "Cleared %d wedged xpcproxy_sim launcher(s) on %s; retrying %s",
                 len(recovered.killed_pids),
                 udid,
+                f"launch of {value}" if verb == "launch" else verb,
             )
-            proc = self.ssh.run(
-                wrapped_open,
-                timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-            )
-            return proc.stdout.strip() or f"Opened {clean_url} on {udid}"
+            output = self.ssh.run(wrapped, timeout=action_timeout).stdout.strip()
+        return output if verb == "launch" else output or f"Opened {value} on {udid}"
 
     def list_displays(self, target: str, *, timeout: float = 60.0) -> list[SimulatorDisplay]:
         """Enumerate connected screens for a simulator via `simctl io <udid> enumerate`."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
+        clean_timeout = validate_timeout_float(timeout, "timeout")
+        udid = self._resolve_target(target, timeout=clean_timeout)
         raw_cmd = _simctl_cmd(f"io {shlex.quote(udid)} enumerate")
-        proc = self.ssh.run(
-            _wrap_guest_timeout(raw_cmd, clean_timeout),
-            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-            retry_on_stale_mux=True,
-        )
-        return parse_simctl_io_displays(proc.stdout)
+        return parse_simctl_io_displays(self._probe(raw_cmd, clean_timeout))
+
+    def _screens(self, udid: str, timeout: float) -> list[SimulatorDisplay]:
+        if timeout == 60.0:
+            return self.list_displays(udid)
+        return self.list_displays(udid, timeout=timeout)
 
     def _resolve_display_selector(
         self,
         udid: str,
         display: str,
         *,
-        displays: Sequence[SimulatorDisplay] | None = None,
         timeout: float = 60.0,
     ) -> str:
         clean_display = validate_display_selector(display)
@@ -1827,13 +1568,8 @@ class IphoneBridge:
                 hint="Pass a single display ID, 'cover', 'inner', 'internal', or 'external'.",
             )
         if lowered in {"cover", "inner"}:
-            clean_timeout = _validate_timeout_float(timeout, "timeout")
-            if displays is not None:
-                screen_list = list(displays)
-            elif clean_timeout == 60.0:
-                screen_list = self.list_displays(udid)
-            else:
-                screen_list = self.list_displays(udid, timeout=clean_timeout)
+            clean_timeout = validate_timeout_float(timeout, "timeout")
+            screen_list = self._screens(udid, clean_timeout)
             matched = next((d for d in screen_list if d.role == lowered), None)
             if matched is None:
                 integrated = [d for d in screen_list if d.screen_type.lower() == "integrated"]
@@ -1856,19 +1592,18 @@ class IphoneBridge:
         """Toggle a simulator display's power state (`timeout` applies per guest command)."""
         if not isinstance(power, bool):
             raise IphoneBridgeError(f"power must be a boolean, got {power!r}")
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
+        clean_timeout = validate_timeout_float(timeout, "timeout")
+        udid = self._resolve_target(target, timeout=clean_timeout)
         resolved_display = self._resolve_display_selector(udid, display, timeout=clean_timeout)
         power_arg = "on" if power else "off"
         raw_cmd = _simctl_cmd(
             f"io {shlex.quote(udid)} screenConfig "
             f"--display={shlex.quote(resolved_display)} power {power_arg}"
         )
-        proc = self.ssh.run(
-            _wrap_guest_timeout(raw_cmd, clean_timeout),
-            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+        return (
+            self._run_guest(raw_cmd, clean_timeout).strip()
+            or f"Set display {resolved_display} power {power_arg} on {udid}"
         )
-        return proc.stdout.strip() or f"Set display {resolved_display} power {power_arg} on {udid}"
 
     def set_posture(
         self,
@@ -1893,16 +1628,12 @@ class IphoneBridge:
         if not isinstance(wait_booted, bool):
             raise IphoneBridgeError(f"wait_booted must be a boolean, got {wait_booted!r}")
         clean_settle = _validate_posture_settle(settle_seconds)
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        clean_timeout = validate_timeout_float(timeout, "timeout")
         clean_posture = posture.lower()
-        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
+        udid = self._resolve_target(target, timeout=clean_timeout)
         if wait_booted:
             self.wait_booted(udid, timeout=clean_timeout)
-        displays = (
-            self.list_displays(udid)
-            if clean_timeout == 60.0
-            else self.list_displays(udid, timeout=clean_timeout)
-        )
+        displays = self._screens(udid, clean_timeout)
         cover = next((d for d in displays if d.role == "cover"), None)
         inner = next((d for d in displays if d.role == "inner"), None)
         if cover is None or inner is None:
@@ -1957,7 +1688,7 @@ class IphoneBridge:
         cmd = (
             f"trap {shlex.quote(f'rm -f -- {q_tmp}')} EXIT; "
             "trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; "
-            f"{_wrap_guest_timeout(inner_capture, timeout)}"
+            f"{wrap_guest_timeout(inner_capture, timeout)}"
         )
 
         run_dir_fd = getattr(self.ssh, "run_stdout_to_dir_fd", None)
@@ -1991,14 +1722,14 @@ class IphoneBridge:
                         staging_name,
                         display_path=local_tmp,
                         max_bytes=MAX_PNG_FILE_BYTES,
-                        timeout=timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+                        timeout=timeout + GUEST_TIMEOUT_GRACE_SECONDS,
                     )
                 else:
                     self.ssh.run_stdout_to_file(
                         cmd,
                         local_tmp,
                         max_bytes=MAX_PNG_FILE_BYTES,
-                        timeout=timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+                        timeout=timeout + GUEST_TIMEOUT_GRACE_SECONDS,
                     )
             except SshError:
                 try:
@@ -2029,82 +1760,23 @@ class IphoneBridge:
                 logger.warning("Failed to remove temporary local screenshot %s: %s", local_tmp, exc)
             raise
 
-    def _capture_screenshot_once(
+    def _capture_screens[T](
         self,
+        batch: _ScreenshotBatch,
         udid: str,
-        dest_dir: Path,
-        dest_name: str,
-        *,
-        dir_fd: int,
-        resolved_display: str | None,
+        plan: Sequence[tuple[T, Path, str | None]],
         timeout: float,
-    ) -> Path:
-        dest = dest_dir / dest_name
-        created_backups: list[str] = []
-        preserved_backup_names: set[str] = set()
-        try:
-            with _private_staging_dir(dir_fd, dest_dir) as (stage_dir, stage_fd, allocated_temps):
-                tmp_name = f".simbox-shot-{os.getpid()}-{secrets.token_hex(6)}.tmp"
-                allocated_temps.append(tmp_name)
-                _, validated_sig = self._capture_screenshot_to_temp(
-                    udid,
-                    stage_dir,
-                    dir_fd=stage_fd,
-                    resolved_display=resolved_display,
-                    timeout=timeout,
-                    tmp_name=tmp_name,
+    ) -> list[tuple[T, Path]]:
+        with _private_staging_dir(batch.dir_fd, batch.parent) as (stage, fd, temps):
+            staged = []
+            for display, path, selector in plan:
+                tmp = f".simbox-shot-{os.getpid()}-{secrets.token_hex(6)}.tmp"
+                temps.append(tmp)  # Register cleanup before capture can be interrupted.
+                _, signature = self._capture_screenshot_to_temp(
+                    udid, stage, dir_fd=fd, resolved_display=selector, timeout=timeout, tmp_name=tmp
                 )
-                commit_log: list[list[Any]] = []
-                with _screenshot_dir_lock(dir_fd):
-                    try:
-                        backup_name: str | None = None
-                        try:
-                            candidate_bak = f".simbox-bak-{os.getpid()}-{secrets.token_hex(6)}.tmp"
-                            orig_id = _backup_regular_file_in_dir(
-                                dir_fd, dest_name, candidate_bak, created_backups
-                            )
-                            if orig_id is not None:
-                                backup_name = candidate_bak
-                            tmp_id = _verify_staged_identity(stage_fd, tmp_name, validated_sig)
-                            commit_entry: list[Any] = [
-                                dest_name,
-                                dest,
-                                backup_name,
-                                orig_id,
-                                tmp_id,
-                                False,
-                            ]
-                            if backup_name is not None:
-                                preserved_backup_names.add(backup_name)
-                            commit_log.append(commit_entry)
-                            os.replace(tmp_name, dest_name, src_dir_fd=stage_fd, dst_dir_fd=dir_fd)
-                            commit_entry[5] = True
-                        except OSError as exc:
-                            raise IphoneBridgeError(
-                                f"Failed to save screenshot to {dest}: {exc}"
-                            ) from exc
-                        _verify_published_paths(dir_fd, dest_dir, [(dest_name, dest, tmp_id)])
-                        preserved_backup_names.clear()
-                    except BaseException as commit_exc:
-                        _rollback_screenshot_commits(
-                            dir_fd, dest_dir, commit_log, preserved_backup_names, commit_exc
-                        )
-                        raise
-                return dest
-        finally:
-            for bak_name in created_backups:
-                if bak_name in preserved_backup_names:
-                    continue
-                try:
-                    os.unlink(bak_name, dir_fd=dir_fd)
-                except FileNotFoundError:
-                    pass
-                except OSError as exc:
-                    logger.warning(
-                        "Failed to remove screenshot backup %s: %s",
-                        dest_dir / bak_name,
-                        exc,
-                    )
+                staged.append((display, path, tmp, signature))
+            return batch.publish(fd, staged)
 
     def screenshot(
         self,
@@ -2115,68 +1787,33 @@ class IphoneBridge:
         timeout: float = 60.0,
     ) -> Path:
         """Capture a simulator screenshot atomically (`timeout` applies per guest command)."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        raw_out = _validate_local_path_raw(
+        clean_timeout = validate_timeout_float(timeout, "timeout")
+        raw_out = validate_local_path_raw(
             local_out_path, "screenshot output path", err_cls=IphoneBridgeError
         )
         if display is not None:
             validate_display_selector(display)
-        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
+        udid = self._resolve_target(target, timeout=clean_timeout)
         resolved_display = (
             self._resolve_display_selector(udid, display, timeout=clean_timeout)
             if display is not None
             else None
         )
-        try:
-            expanded_out = raw_out.expanduser()
-        except (OSError, RuntimeError) as exc:
-            raise IphoneBridgeError(
-                f"Failed to prepare screenshot output directory for {raw_out}: {exc}"
-            ) from exc
-        if os.path.islink(expanded_out):
-            raise IphoneBridgeError(f"Refusing symlinked screenshot output path: {expanded_out}")
-        raw_name = expanded_out.name
-        if not raw_name or raw_name in {".", ".."} or "/" in raw_name or "\\" in raw_name:
-            raise IphoneBridgeError(f"Invalid screenshot output filename: {raw_name!r}")
-        try:
-            resolved_parent = expanded_out.parent.resolve()
-            dir_fd = _open_dir_anchored(resolved_parent, create=True, resolve=False)
-        except (OSError, RuntimeError) as exc:
-            raise IphoneBridgeError(
-                f"Failed to prepare screenshot output directory for {raw_out}: {exc}"
-            ) from exc
+        dest = _screenshot_path(raw_out, multiple=False)
+        dir_fd = _open_screenshot_dir(dest, raw_out)
 
-        dest = resolved_parent / raw_name
-        try:
+        def capture(selector: str | None) -> Path:
+            batch = _ScreenshotBatch(dir_fd, dest.parent)
             try:
-                dest_st = os.lstat(raw_name, dir_fd=dir_fd)
-            except FileNotFoundError:
-                dest_st = None
-            except OSError as exc:
-                raise IphoneBridgeError(
-                    f"Failed to inspect screenshot output path {dest}: {exc}"
-                ) from exc
-            if dest_st is not None:
-                if stat.S_ISLNK(dest_st.st_mode):
-                    raise IphoneBridgeError(f"Refusing symlinked screenshot output path: {dest}")
-                if stat.S_ISDIR(dest_st.st_mode):
-                    raise IphoneBridgeError(
-                        f"Screenshot output path must be a file path, not a directory: {dest}"
-                    )
-                if not stat.S_ISREG(dest_st.st_mode):
-                    raise IphoneBridgeError(
-                        f"Screenshot output path must be a regular file: {dest}"
-                    )
+                self._capture_screens(batch, udid, [(None, dest, selector)], clean_timeout)
+                return dest
+            finally:
+                batch.cleanup()
 
+        try:
+            _inspect_screenshot(dir_fd, dest)
             try:
-                return self._capture_screenshot_once(
-                    udid,
-                    resolved_parent,
-                    raw_name,
-                    dir_fd=dir_fd,
-                    resolved_display=resolved_display,
-                    timeout=clean_timeout,
-                )
+                return capture(resolved_display)
             except SshError as exc:
                 if resolved_display is not None or not _is_multi_display_ambiguity_error(
                     exc.message
@@ -2184,11 +1821,7 @@ class IphoneBridge:
                     raise
                 fallback_display: str | None = None
                 try:
-                    displays = (
-                        self.list_displays(udid)
-                        if clean_timeout == 60.0
-                        else self.list_displays(udid, timeout=clean_timeout)
-                    )
+                    displays = self._screens(udid, clean_timeout)
                 except (SshError, IphoneBridgeError):
                     displays = []
                 cover = next((d for d in displays if d.role == "cover"), None)
@@ -2203,14 +1836,7 @@ class IphoneBridge:
                     fallback_display = _extract_display_from_ambiguity_error(exc.message)
                 if fallback_display is None:
                     raise
-                return self._capture_screenshot_once(
-                    udid,
-                    resolved_parent,
-                    raw_name,
-                    dir_fd=dir_fd,
-                    resolved_display=fallback_display,
-                    timeout=clean_timeout,
-                )
+                return capture(fallback_display)
         finally:
             with contextlib.suppress(OSError):
                 os.close(dir_fd)
@@ -2232,28 +1858,12 @@ class IphoneBridge:
         via per-file ``os.replace()``, so concurrent readers inspecting the directory mid-commit
         may briefly observe an intermediate mixed set.
         """
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        raw_out = _validate_local_path_raw(
+        clean_timeout = validate_timeout_float(timeout, "timeout")
+        raw_out = validate_local_path_raw(
             local_out_path, "screenshot output path", err_cls=IphoneBridgeError
         )
-        try:
-            expanded_out = raw_out.expanduser()
-        except (OSError, RuntimeError) as exc:
-            raise IphoneBridgeError(
-                f"Failed to resolve screenshot output path {raw_out}: {exc}"
-            ) from exc
-        if os.path.islink(expanded_out):
-            raise IphoneBridgeError(f"Refusing symlinked screenshot output path: {expanded_out}")
-        raw_name = expanded_out.name
-        if not raw_name or raw_name in {".", ".."} or "/" in raw_name or "\\" in raw_name:
-            raise IphoneBridgeError(f"Invalid screenshot output filename: {raw_name!r}")
-        try:
-            resolved_parent = expanded_out.parent.resolve()
-        except (OSError, RuntimeError) as exc:
-            raise IphoneBridgeError(
-                f"Failed to resolve screenshot output path {raw_out}: {exc}"
-            ) from exc
-        base_dest = resolved_parent / raw_name
+        base_dest = _screenshot_path(raw_out, multiple=True)
+        resolved_parent = base_dest.parent
         if os.path.islink(base_dest):
             raise IphoneBridgeError(f"Refusing symlinked screenshot output path: {base_dest}")
         if base_dest.exists() and base_dest.is_dir():
@@ -2265,12 +1875,8 @@ class IphoneBridge:
         if not stem or stem in {".", ".."} or "/" in stem or "\\" in stem:
             raise IphoneBridgeError(f"Invalid screenshot output filename: {base_dest.name!r}")
 
-        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
-        displays = (
-            self.list_displays(udid)
-            if clean_timeout == 60.0
-            else self.list_displays(udid, timeout=clean_timeout)
-        )
+        udid = self._resolve_target(target, timeout=clean_timeout)
+        displays = self._screens(udid, clean_timeout)
         integrated = [d for d in displays if d.screen_type.lower() == "integrated"]
         if not integrated:
             raise IphoneBridgeError(
@@ -2278,7 +1884,7 @@ class IphoneBridge:
                 hint="Verify the simulator is booted and exposes at least one Integrated screen.",
             )
 
-        plan: list[tuple[SimulatorDisplay, str, Path, str]] = []
+        plan: list[tuple[SimulatorDisplay, Path, str]] = []
         seen_names: set[str] = set()
         for disp in integrated:
             tag = validate_display_selector(disp.role or disp.screen_id)
@@ -2299,162 +1905,26 @@ class IphoneBridge:
                     f"Derived screenshot path collision for display {disp.screen_id!r}: {candidate}"
                 )
             seen_names.add(derived_name)
-            plan.append((disp, derived_name, candidate, screen_selector))
+            plan.append((disp, candidate, screen_selector))
 
+        dir_fd = _open_screenshot_dir(base_dest, raw_out)
+        batch = _ScreenshotBatch(dir_fd, resolved_parent)
         try:
-            dir_fd = _open_dir_anchored(resolved_parent, create=True, resolve=False)
-        except (OSError, RuntimeError) as exc:
-            raise IphoneBridgeError(
-                f"Failed to prepare screenshot output directory for {raw_out}: {exc}"
-            ) from exc
-
-        created_backups: list[str] = []
-        preserved_backup_names: set[str] = set()
-        try:
-            try:
-                base_st = os.lstat(raw_name, dir_fd=dir_fd)
-            except FileNotFoundError:
-                base_st = None
-            except OSError as exc:
-                raise IphoneBridgeError(
-                    f"Failed to inspect screenshot output path {base_dest}: {exc}"
-                ) from exc
-            if base_st is not None:
-                if stat.S_ISLNK(base_st.st_mode):
-                    raise IphoneBridgeError(
-                        f"Refusing symlinked screenshot output path: {base_dest}"
-                    )
-                if stat.S_ISDIR(base_st.st_mode):
-                    raise IphoneBridgeError(
-                        f"Screenshot output path must be a file path, not a directory: {base_dest}"
-                    )
-
-            for _disp, out_name, out_path, _screen_selector in plan:
-                try:
-                    target_st = os.lstat(out_name, dir_fd=dir_fd)
-                except FileNotFoundError:
-                    target_st = None
-                except OSError as exc:
-                    raise IphoneBridgeError(
-                        f"Failed to inspect screenshot target {out_path}: {exc}"
-                    ) from exc
-                if target_st is not None:
-                    if stat.S_ISLNK(target_st.st_mode):
-                        raise IphoneBridgeError(
-                            f"Refusing to overwrite symlink screenshot target: {out_path}"
-                        )
-                    if stat.S_ISDIR(target_st.st_mode):
-                        raise IphoneBridgeError(
-                            f"Derived screenshot target must be a file path, not a directory: "
-                            f"{out_path}"
-                        )
-                    if not stat.S_ISREG(target_st.st_mode):
-                        raise IphoneBridgeError(
-                            f"Derived screenshot target must be a regular file: {out_path}"
-                        )
-
-            with _private_staging_dir(dir_fd, resolved_parent) as (
-                stage_dir,
-                stage_fd,
-                allocated_temps,
-            ):
-                staged: list[
-                    tuple[SimulatorDisplay, str, tuple[int, int, int, int, int], str, Path]
-                ] = []
-                for disp, out_name, out_path, screen_selector in plan:
-                    tmp_name = f".simbox-shot-{os.getpid()}-{secrets.token_hex(6)}.tmp"
-                    # Register staging cleanup before capture starts so an interrupt after
-                    # capture returns cannot leak the validated temporary PNG.
-                    allocated_temps.append(tmp_name)
-                    _, validated_sig = self._capture_screenshot_to_temp(
-                        udid,
-                        stage_dir,
-                        dir_fd=stage_fd,
-                        resolved_display=screen_selector,
-                        timeout=clean_timeout,
-                        tmp_name=tmp_name,
-                    )
-                    staged.append((disp, tmp_name, validated_sig, out_name, out_path))
-
-                captured: list[tuple[SimulatorDisplay, Path]] = []
-                # Each entry: [out_name, out_path, backup_name, orig_id, tmp_id, confirmed]
-                commit_log: list[list[Any]] = []
-                with _screenshot_dir_lock(dir_fd):
-                    try:
-                        for disp, tmp_name, validated_sig, out_name, out_path in staged:
-                            backup_name: str | None = None
-                            orig_id: tuple[int, int] | None = None
-                            try:
-                                candidate_bak = (
-                                    f".simbox-bak-{os.getpid()}-{secrets.token_hex(6)}.tmp"
-                                )
-                                orig_id = _backup_regular_file_in_dir(
-                                    dir_fd, out_name, candidate_bak, created_backups
-                                )
-                                if orig_id is not None:
-                                    backup_name = candidate_bak
-                                tmp_id = _verify_staged_identity(stage_fd, tmp_name, validated_sig)
-                                commit_entry: list[Any] = [
-                                    out_name,
-                                    out_path,
-                                    backup_name,
-                                    orig_id,
-                                    tmp_id,
-                                    False,
-                                ]
-                                # Fail closed: preserve backup until publication verification
-                                # succeeds or rollback proves this entry did not take effect or
-                                # was restored.
-                                if backup_name is not None:
-                                    preserved_backup_names.add(backup_name)
-                                commit_log.append(commit_entry)
-                                os.replace(
-                                    tmp_name,
-                                    out_name,
-                                    src_dir_fd=stage_fd,
-                                    dst_dir_fd=dir_fd,
-                                )
-                                commit_entry[5] = True
-                            except OSError as exc:
-                                raise IphoneBridgeError(
-                                    f"Failed to save screenshot to {out_path}: {exc}"
-                                ) from exc
-                            captured.append((disp, out_path))
-                        _verify_published_paths(
-                            dir_fd,
-                            resolved_parent,
-                            [(entry[0], entry[1], entry[4]) for entry in commit_log],
-                        )
-                        preserved_backup_names.clear()
-                    except BaseException as commit_exc:
-                        _rollback_screenshot_commits(
-                            dir_fd, resolved_parent, commit_log, preserved_backup_names, commit_exc
-                        )
-                        raise
-                return captured
+            _inspect_screenshot(dir_fd, base_dest, base=True)
+            for _, path, _ in plan:
+                _inspect_screenshot(dir_fd, path, derived=True)
+            return self._capture_screens(batch, udid, plan, clean_timeout)
         finally:
-            for bak_name in created_backups:
-                if bak_name in preserved_backup_names:
-                    continue
-                try:
-                    os.unlink(bak_name, dir_fd=dir_fd)
-                except FileNotFoundError:
-                    pass
-                except OSError as exc:
-                    logger.warning(
-                        "Failed to remove screenshot backup %s: %s",
-                        resolved_parent / bak_name,
-                        exc,
-                    )
+            batch.cleanup()
             with contextlib.suppress(OSError):
                 os.close(dir_fd)
 
     def open_ui(self, target: str | None = None, *, timeout: float = 30.0) -> str:
         """Open Xcode 27.2+ DeviceHub.app (falling back to Simulator.app) inside the macOS guest."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        clean_timeout = validate_timeout_float(timeout, "timeout")
         udid: str | None = None
         if target is not None:
-            udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
+            udid = self._resolve_target(target, timeout=clean_timeout)
 
         udid_args = (
             f" --args -CurrentDeviceUDID {shlex.quote(udid)}"
@@ -2495,11 +1965,7 @@ class IphoneBridge:
             "fi; "
             "printf 'Opened %s\\n' \"$APP\""
         )
-        proc = self.ssh.run(
-            _wrap_guest_timeout(raw_cmd, clean_timeout),
-            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-        )
-        return proc.stdout.strip() or "Opened simulator UI"
+        return self._run_guest(raw_cmd, clean_timeout).strip() or "Opened simulator UI"
 
     def run_guest_script(
         self,
@@ -2508,7 +1974,7 @@ class IphoneBridge:
         timeout: float = 300.0,
     ) -> str:
         """Stream a local bash script to `bash -s --` inside the guest over a single SSH call."""
-        raw_script = _validate_local_path_raw(
+        raw_script = validate_local_path_raw(
             local_script, "guest script path", err_cls=IphoneBridgeError
         )
         script_path = raw_script.expanduser()
@@ -2528,13 +1994,13 @@ class IphoneBridge:
             fstat = os.fstat(fd)
             if not stat.S_ISREG(fstat.st_mode):
                 raise IphoneBridgeError(f"Guest script is not a regular file: {script_path}")
-            if int(fstat.st_size) > _MAX_GUEST_SCRIPT_BYTES:
+            if int(fstat.st_size) > MAX_GUEST_SCRIPT_BYTES:
                 raise IphoneBridgeError(
-                    f"Guest script exceeds {_MAX_GUEST_SCRIPT_BYTES} bytes: {script_path}"
+                    f"Guest script exceeds {MAX_GUEST_SCRIPT_BYTES} bytes: {script_path}"
                 )
             with os.fdopen(fd, "rb") as fh:
                 fd = -1
-                script_bytes = fh.read(_MAX_GUEST_SCRIPT_BYTES + 1)
+                script_bytes = fh.read(MAX_GUEST_SCRIPT_BYTES + 1)
         except IphoneBridgeError:
             raise
         except OSError as exc:
@@ -2543,9 +2009,9 @@ class IphoneBridge:
             if fd >= 0:
                 os.close(fd)
 
-        if len(script_bytes) > _MAX_GUEST_SCRIPT_BYTES:
+        if len(script_bytes) > MAX_GUEST_SCRIPT_BYTES:
             raise IphoneBridgeError(
-                f"Guest script exceeds {_MAX_GUEST_SCRIPT_BYTES} bytes: {script_path}"
+                f"Guest script exceeds {MAX_GUEST_SCRIPT_BYTES} bytes: {script_path}"
             )
 
         if args:

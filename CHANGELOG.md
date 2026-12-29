@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **The `mac-tart-vm` backend.** Simbox no longer runs macOS virtual machines on a Mac through Tart. It had only been tested with mocks. A `simbox.toml` or saved record that still names it gets an error that says so and what to do, and your Tart virtual machines are not touched. macOS virtual machines on Linux (`linux-kvm-vm`), simulators on a Mac (`mac-native`) and real iPhones (`physical-ios`) stay.
+
+### Fixed
+
+- **Engine downloads no longer fail when one of GitHub's servers cannot be reached.** Simbox used its whole time limit trying to connect to the first address it was given. It now tries the next address after 5 seconds, and gives the last one the full limit.
+- **A helper process ending no longer stops a freeze.** A freeze tied to one simulator was refused when one of that simulator's short-lived helper processes ended while Simbox was checking it. Once the system confirms such a helper has ended, Simbox now checks the simulator again, and still refuses if it cannot confirm that everything is paused.
+- **The console starts again when a job was still waiting for a worker.** If the console stopped while a build or other job was waiting for a remote worker, the next `simbox serve start` crashed. It now starts and marks that job as failed.
+- **Stopping an engine install part-way keeps the version you had.** If you press Ctrl-C or the install fails while `simbox engine install` is switching versions, Simbox puts the previous version back.
+
 ## [0.5.0] - 2026-12-24
 
 ### Added
@@ -71,7 +82,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - On x86-64 Linux at `3d0e2811647df719f3c71ab044ceb27d79780b85` before the version bump, 14 coordinated snapshot integration tests, eight unit tests and a rollback control passed. Each participant must fence all writers and new opens. Deadlines are cooperative between filesystem operations. Undrained messages and external services remain outside the snapshot.
 - QEMU 11.1.90 (development build) passed live replay with reflink and forced copy. A fresh process reproduced an injected register mismatch from disk. Replay supports only a diskless x86 PC under TCG, with no network or passthrough. External effects remain uncontrolled. Comparison covers sampled registers and QMP events only. See [reproduction and limits](docs/PARITY.md#qemu-record-and-replay).
-- Rust and Cargo 1.99.1 ran the kernel tests. Kani 0.68.0 with CBMC 6.11.0 verified 9/9 bounded harnesses. Quint 0.35.0 passed 16 directed tests and seeded simulations across five models. **Neither Verus nor Anneal ran.** Deductive verification and the remaining [release gates](docs/v2/ROADMAP.md) stay open.
+- Rust and Cargo 1.99.1 ran the kernel tests. Kani 0.68.0 with CBMC 6.11.0 verified 9/9 bounded harnesses. Quint 0.35.0 passed 16 directed tests and seeded simulations across five models. **Neither Verus nor Anneal ran.** Deductive verification and the remaining [release gates](ROADMAP.md) stay open.
 - [Tier 0 and Android lifecycle and state evidence](docs/PARITY.md#tier-0-control) remains pinned to v0.3.0. Live sign-off is still pending for `linux-x86sim` and `mac-native`.
 
 ## [0.3.0] - 2026-12-21

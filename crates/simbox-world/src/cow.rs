@@ -27,6 +27,8 @@ mod recovery;
 pub(crate) use recovery::{StageName, recover, recover_dir_checked};
 
 pub(crate) const MAX_ENTRIES: usize = 100_000;
+/// How many times a reader waits for a publisher to seal what it has just renamed.
+const SEAL_WAITS: usize = 2_000;
 const READ: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
     .union(OFlags::NOFOLLOW)
@@ -108,24 +110,9 @@ impl CopyMode {
 
 /// The destination was installed, but a directory sync failed.
 /// Callers can inspect `io::Error::get_ref` for this type before retrying.
-#[derive(Debug)]
-pub struct DurabilityUnconfirmed(pub io::Error);
-
-impl std::fmt::Display for DurabilityUnconfirmed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "destination installed, directory sync failed: {}",
-            self.0
-        )
-    }
-}
-
-impl std::error::Error for DurabilityUnconfirmed {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
-    }
-}
+#[derive(Debug, thiserror::Error)]
+#[error("destination installed, directory sync failed: {0}")]
+pub struct DurabilityUnconfirmed(#[source] pub io::Error);
 
 /// A directory was installed and its rollback could not be confirmed.
 /// `destination` is the requested label, even if rollback moved the directory.
@@ -134,27 +121,13 @@ impl std::error::Error for DurabilityUnconfirmed {
 /// before publishing. If retraction itself failed, the label may still exist.
 /// Recovery never removes published labels. Do not delete one by name.
 /// For other tree clones, inspect the destination for a partial tree.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("installed {destination:?}, publication failed: {sync}, rollback unconfirmed: {rollback}")]
 pub struct RollbackUnconfirmed {
     pub destination: OsString,
+    #[source]
     pub sync: io::Error,
     pub rollback: io::Error,
-}
-
-impl std::fmt::Display for RollbackUnconfirmed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "installed {:?}, publication failed: {}, rollback unconfirmed: {}",
-            self.destination, self.sync, self.rollback
-        )
-    }
-}
-
-impl std::error::Error for RollbackUnconfirmed {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.sync)
-    }
 }
 
 fn unconfirmed(error: io::Error) -> io::Error {
@@ -236,6 +209,25 @@ fn create_or_open(
 
 pub(crate) fn subdir(dir: &File, name: &OsStr) -> io::Result<File> {
     Ok(fs::openat(dir, name, DIR, Mode::empty())?.into())
+}
+
+/// Open a published directory. On macOS its publisher may have to rename it
+/// write-only and seal it just afterwards, so give that moment time to pass.
+/// A publisher that died in between still ends in the original refusal.
+pub(crate) fn published(parent: &File, name: &OsStr, wait: impl Fn()) -> io::Result<File> {
+    for _ in 0..SEAL_WAITS {
+        match subdir(parent, name) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => (),
+            result => return result,
+        }
+        let entry = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if Mode::from_raw_mode(entry.st_mode) != Mode::WUSR {
+            break;
+        }
+        wait();
+    }
+    // The seal may have landed between the last refusal and that look.
+    subdir(parent, name)
 }
 
 // Once a tree root is pinned, check every edge, including components reopened
@@ -791,7 +783,7 @@ fn read_retry(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
 
 // A File-to-File io::copy can use copy_file_range, which can itself
 // reflink. Explicit reads and writes exercise the full allocation path.
-fn ensure_space(dest: &File, size: u64) -> io::Result<()> {
+pub(crate) fn ensure_space(dest: &File, size: u64) -> io::Result<()> {
     let space = fs::fstatvfs(dest)?;
     if size > space.f_bavail.saturating_mul(space.f_frsize) {
         return Err(io::ErrorKind::StorageFull.into());
@@ -907,18 +899,13 @@ pub(crate) fn descend(root: &File, relative: &Path) -> io::Result<File> {
 /// Fsync a directory tree bottom-up. Directory creation and entry publication
 /// are separate operations, so syncing only the leaf containing a file does not
 /// make deeper parent names durable after a crash.
-pub(crate) fn sync_tree(root: &File) -> io::Result<()> {
-    fn sync_dir(dir: &File) -> io::Result<()> {
-        for name in names(dir)? {
-            if kind(dir, &name)? == FileType::Directory {
-                let child = tree_subdir(dir, &name)?;
-                sync_dir(&child)?;
-            }
+pub(crate) fn sync_tree(dir: &File) -> io::Result<()> {
+    for name in names(dir)? {
+        if kind(dir, &name)? == FileType::Directory {
+            sync_tree(&tree_subdir(dir, &name)?)?;
         }
-        dir.sync_all()
     }
-
-    sync_dir(root)
+    dir.sync_all()
 }
 
 pub(crate) fn parent(root: &File, path: &Path) -> io::Result<File> {

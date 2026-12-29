@@ -3,28 +3,24 @@
 from __future__ import annotations
 
 import contextlib
-import errno
-import gzip
 import hashlib
 import hmac
-import io
 import json
+import operator
 import os
 import plistlib
 import re
 import secrets
 import shutil
 import stat
-import tarfile
 import tempfile
 import xml.parsers.expat
-import zlib
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, NamedTuple, Protocol, runtime_checkable
 
 from simbox import get_version
 from simbox.core.fs import (
@@ -84,7 +80,7 @@ from simbox.fabric.runner import (
     discover_fabric_executors,
     validate_executor_binding,
 )
-from simbox.fabric.simtrace import redact_sensitive_data, redact_sensitive_text
+from simbox.fabric.simtrace import BundleArchive, redact_sensitive_data, redact_sensitive_text
 from simbox.paths import SimboxPaths
 
 SIMSTATE_SCHEMA_VERSION = 1
@@ -92,75 +88,36 @@ MAX_SIMSTATE_WIRE_BYTES = MAX_SIMSTATE_DATA_BYTES  # 64 MiB
 MAX_SIMSTATE_UNCOMPRESSED_BYTES = MAX_SIMSTATE_DATA_BYTES  # 64 MiB
 MAX_SIMSTATE_MEMBERS = MAX_SIMSTATE_FILES
 
-_STREAM_CHUNK_BYTES = 64 * 1024
-_TAR_HEADER_OVERHEAD_PER_MEMBER = 4096
-_TAR_TRAILER_OVERHEAD = 65536
 _MAX_NOTES_LEN = 4096
 _MAX_JSON_DEPTH = 32
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 
-_SIMSTATE_ALLOWED_KEYS: frozenset[str] = frozenset(
-    {
-        "schema_version",
-        "parent_state_id",
-        "parent_sha256",
-        "state_id",
-        "name",
-        "bundle_id",
-        "platform",
-        "created_at",
-        "simbox_version",
-        "redacted",
-        "source_backend",
-        "source_device",
-        "defaults",
-        "permissions",
-        "keychain_stubs",
-        "member_hashes",
-        "notes",
-    }
+_REQUIRED_FIELDS = (
+    "schema_version",
+    "state_id",
+    "name",
+    "bundle_id",
+    "platform",
+    "created_at",
+    "simbox_version",
+    "redacted",
+    "member_hashes",
 )
+_OPTIONAL_FIELDS = (
+    "parent_state_id",
+    "parent_sha256",
+    "source_backend",
+    "source_device",
+    "defaults",
+    "permissions",
+    "keychain_stubs",
+    "notes",
+)
+_SIMSTATE_ALLOWED_KEYS = frozenset((*_REQUIRED_FIELDS, *_OPTIONAL_FIELDS))
 
 
 class _StateLimitError(FabricError):
     """Internal sentinel raised when a streamed ``.simstate`` exceeds size caps."""
-
-
-class _BoundedStateStream(io.BufferedIOBase):
-    """Read-only bounded stream wrapper with Python 3.14 GC-safe flush/close semantics."""
-
-    def __init__(self, wrapped: Any, max_bytes: int, *, label: str) -> None:
-        self._wrapped = wrapped
-        self._max_bytes = max_bytes
-        self._label = label
-        self._total_read = 0
-
-    def readable(self) -> bool:
-        return True
-
-    def read(self, size: int | None = -1) -> bytes:
-        req = -1 if size is None else size
-        remaining = self._max_bytes - self._total_read
-        to_read = remaining + 1 if req < 0 or req > remaining + 1 else req
-        chunk = self._wrapped.read(to_read)
-        if not isinstance(chunk, bytes):
-            chunk = bytes(chunk)
-        self._total_read += len(chunk)
-        if self._total_read > self._max_bytes:
-            raise _StateLimitError(
-                f"Simstate {self._label} exceeds maximum limit of {self._max_bytes} bytes"
-            )
-        return chunk
-
-    def read1(self, size: int = -1) -> bytes:
-        return self.read(size)
-
-    def flush(self) -> None:
-        return None
-
-    def close(self) -> None:
-        if not self.closed:
-            super().close()
 
 
 def _validate_iso_timestamp(value: object, label: str) -> str:
@@ -231,85 +188,70 @@ def _normalize_tar_member_path(raw_name: str) -> str:
     return _validate_files_relpath(cleaned, "simstate member", allow_state_json=True)
 
 
-def _fold_member_path(norm_path: str) -> str:
-    """Return a component-wise casefolded key for case-insensitive volume safety (e.g. APFS)."""
-    return "/".join(part.casefold() for part in norm_path.split("/"))
+class _MemberPaths:
+    """Case-insensitive file and directory identities within one fixture."""
 
+    def __init__(self) -> None:
+        self.files: dict[str, str] = {}
+        self.dirs: dict[str, str] = {}
 
-def _register_member_path_no_conflict(
-    norm_path: str,
-    seen_paths: dict[str, str],
-    seen_dirs: dict[str, str],
-    *,
-    label: str,
-) -> None:
-    """Reject duplicate/case-colliding paths and file-vs-directory conflicts in either order."""
-    parts = norm_path.split("/")
-    folded_parts = [part.casefold() for part in parts]
-    folded_path = "/".join(folded_parts)
-    if folded_path in seen_paths:
-        existing = seen_paths[folded_path]
-        if existing == norm_path:
-            raise FabricError(f"{label} contains duplicate normalized path: {norm_path!r}")
-        raise FabricError(
-            f"{label} contains case-insensitive path collision between "
-            f"{existing!r} and {norm_path!r}"
-        )
-    if folded_path in seen_dirs:
-        existing_dir = seen_dirs[folded_path]
-        raise FabricError(
-            f"{label} contains file/directory path conflict between "
-            f"{existing_dir!r} and {norm_path!r}"
-        )
-    for idx in range(1, len(parts)):
-        parent = "/".join(parts[:idx])
-        folded_parent = "/".join(folded_parts[:idx])
-        if folded_parent in seen_paths:
-            existing_file = seen_paths[folded_parent]
+    def add_files(self, paths: Iterable[str], label: str) -> None:
+        for path in paths:
+            self.add(path, label)
+
+    def add(self, path: str, label: str) -> None:
+        folded = path.casefold()
+        existing = self.files.get(folded)
+        if existing is not None:
+            if existing == path:
+                raise FabricError(f"{label} contains duplicate normalized path: {path!r}")
+            raise FabricError(
+                f"{label} contains case-insensitive path collision between "
+                f"{existing!r} and {path!r}"
+            )
+        if folded in self.dirs:
             raise FabricError(
                 f"{label} contains file/directory path conflict between "
-                f"{existing_file!r} and {norm_path!r}"
+                f"{self.dirs[folded]!r} and {path!r}"
             )
-        existing_parent = seen_dirs.get(folded_parent)
-        if existing_parent is not None and existing_parent != parent:
+        parts = path.split("/")
+        for idx in range(1, len(parts)):
+            parent = "/".join(parts[:idx])
+            key = parent.casefold()
+            if key in self.files:
+                raise FabricError(
+                    f"{label} contains file/directory path conflict between "
+                    f"{self.files[key]!r} and {path!r}"
+                )
+            previous = self.dirs.setdefault(key, parent)
+            if previous != parent:
+                raise FabricError(
+                    f"{label} contains case-insensitive directory path collision between "
+                    f"{previous!r} and {parent!r} (via {path!r})"
+                )
+        self.files[folded] = path
+
+    def preferences_member(self, bundle_id: str, *, reserve_for: str | None = None) -> str | None:
+        # Restore can replace an existing preferences file, including a case variant.
+        path = f"files/Library/Preferences/{bundle_id}.plist"
+        folded = path.casefold()
+        if reserve_for is not None and folded not in self.files:
+            self.add(path, reserve_for)
+        return self.files.get(folded)
+
+    def check_restore(
+        self, fixture: SimstateFixture, sizes: Iterable[tuple[str, int]], label: str
+    ) -> None:
+        if not fixture.defaults:
+            return
+        prefs = self.preferences_member(fixture.bundle_id, reserve_for=label)
+        generated = len(serialize_plist_defaults(fixture.defaults, max_depth=_MAX_JSON_DEPTH))
+        restore_bytes = generated + sum(size for path, size in sizes if path != prefs)
+        if restore_bytes > MAX_SIMSTATE_DATA_BYTES:
             raise FabricError(
-                f"{label} contains case-insensitive directory path collision between "
-                f"{existing_parent!r} and {parent!r} (via {norm_path!r})"
+                f"Simstate restored payload ({restore_bytes} bytes including generated preferences "
+                f"plist) exceeds MAX_SIMSTATE_DATA_BYTES ({MAX_SIMSTATE_DATA_BYTES})"
             )
-    for idx in range(1, len(parts)):
-        folded_parent = "/".join(folded_parts[:idx])
-        seen_dirs.setdefault(folded_parent, "/".join(parts[:idx]))
-    seen_paths[folded_path] = norm_path
-
-
-def _validate_no_path_tree_conflicts(paths: Iterable[str], *, label: str) -> None:
-    """Validate that no member paths collide case-insensitively or conflict as file vs directory."""
-    seen_paths: dict[str, str] = {}
-    seen_dirs: dict[str, str] = {}
-    for rel in paths:
-        _register_member_path_no_conflict(rel, seen_paths, seen_dirs, label=label)
-
-
-def _validate_generated_prefs_plist_path(
-    bundle_id: str,
-    member_paths: Iterable[str],
-    *,
-    label: str,
-) -> None:
-    """Validate that generated ``Library/Preferences/<bundle_id>.plist`` does not collide with dirs.
-
-    An existing regular file at the exact or case-equivalent preferences plist path is allowed
-    because restore explicitly replaces it with the generated preferences plist.
-    """
-    prefs_member = f"files/Library/Preferences/{bundle_id}.plist"
-    prefs_folded = _fold_member_path(prefs_member)
-    seen_paths: dict[str, str] = {}
-    seen_dirs: dict[str, str] = {}
-    for rel in member_paths:
-        _register_member_path_no_conflict(rel, seen_paths, seen_dirs, label=label)
-    if prefs_folded in seen_paths:
-        return
-    _register_member_path_no_conflict(prefs_member, seen_paths, seen_dirs, label=label)
 
 
 def _check_serialized_defaults_size(encoded: dict[str, Any]) -> dict[str, Any]:
@@ -324,24 +266,14 @@ def _check_serialized_defaults_size(encoded: dict[str, Any]) -> dict[str, Any]:
     return encoded
 
 
-def _validate_encoded_defaults_mapping(raw: object) -> dict[str, Any]:
+def _validate_defaults(raw: object, *, encoded: bool) -> dict[str, Any]:
     if raw is None:
         return {}
     if not isinstance(raw, Mapping):
         raise FabricError(f"SimstateFixture.defaults must be a mapping, got {type(raw).__name__}")
     _validate_json_depth(raw, label="SimstateFixture.defaults")
-    validated = validate_encoded_plist_defaults(raw, max_depth=_MAX_JSON_DEPTH)
-    return _check_serialized_defaults_size(validated)
-
-
-def _validate_raw_defaults_mapping(raw: object) -> dict[str, Any]:
-    if raw is None:
-        return {}
-    if not isinstance(raw, Mapping):
-        raise FabricError(f"SimstateFixture.defaults must be a mapping, got {type(raw).__name__}")
-    _validate_json_depth(raw, label="SimstateFixture.defaults")
-    encoded = encode_plist_defaults(raw, max_depth=_MAX_JSON_DEPTH)
-    return _check_serialized_defaults_size(encoded)
+    convert = validate_encoded_plist_defaults if encoded else encode_plist_defaults
+    return _check_serialized_defaults_size(convert(raw, max_depth=_MAX_JSON_DEPTH))
 
 
 def _validate_keychain_stubs(raw: object) -> dict[str, str]:
@@ -646,17 +578,17 @@ class SimstateFixture:
         object.__setattr__(self, "synthetic_keychain", _validated_items(self.synthetic_keychain))
         if self.environment is not None and not isinstance(self.environment, SimstateEnvironment):
             raise FabricError("Invalid SimstateEnvironment")
-        version = validate_int_range(
+        validate_int_range(
             self.schema_version,
             label="SimstateFixture.schema_version",
             minimum=SIMSTATE_SCHEMA_VERSION,
             maximum=SIMSTATE_SCHEMA_VERSION,
             error_cls=FabricError,
         )
-        clean_id = validate_fabric_slug(self.state_id, "SimstateFixture.state_id")
-        clean_name = validate_fabric_slug(self.name, "SimstateFixture.name")
-        clean_bundle = validate_driver_bundle_id(self.bundle_id)
-        clean_plat = validate_fabric_slug(self.platform, "SimstateFixture.platform")
+        validate_fabric_slug(self.state_id, "SimstateFixture.state_id")
+        validate_fabric_slug(self.name, "SimstateFixture.name")
+        validate_driver_bundle_id(self.bundle_id)
+        validate_fabric_slug(self.platform, "SimstateFixture.platform")
         clean_created = _validate_iso_timestamp(self.created_at, "SimstateFixture.created_at")
         if (
             not isinstance(self.simbox_version, str)
@@ -668,17 +600,11 @@ class SimstateFixture:
             raise FabricError(f"Invalid SimstateFixture.simbox_version {self.simbox_version!r}")
         if not isinstance(self.redacted, bool):
             raise FabricError("SimstateFixture.redacted must be a bool")
-        clean_backend = (
+        if self.source_backend is not None:
             validate_fabric_slug(self.source_backend, "SimstateFixture.source_backend")
-            if self.source_backend is not None
-            else None
-        )
-        clean_device = (
+        if self.source_device is not None:
             validate_driver_device_name(self.source_device)
-            if self.source_device is not None
-            else None
-        )
-        clean_defaults = _validate_encoded_defaults_mapping(self.defaults)
+        clean_defaults = _validate_defaults(self.defaults, encoded=True)
         clean_perms = validate_tcc_permissions(self.permissions)
         clean_stubs = _validate_keychain_stubs(self.keychain_stubs)
         if not isinstance(self.member_hashes, Mapping):
@@ -693,15 +619,10 @@ class SimstateFixture:
             )
             digest = _validate_sha256(raw_digest, f"SimstateFixture.member_hashes[{member!r}]")
             cloned_hashes[member] = digest
-        _validate_no_path_tree_conflicts(
-            cloned_hashes.keys(), label="SimstateFixture.member_hashes"
-        )
+        paths = _MemberPaths()
+        paths.add_files(cloned_hashes, "SimstateFixture.member_hashes")
         if clean_defaults:
-            _validate_generated_prefs_plist_path(
-                clean_bundle,
-                cloned_hashes.keys(),
-                label="SimstateFixture",
-            )
+            paths.preferences_member(self.bundle_id, reserve_for="SimstateFixture")
         if (
             not isinstance(self.notes, str)
             or "\x00" in self.notes
@@ -710,15 +631,8 @@ class SimstateFixture:
         ):
             raise FabricError("Invalid SimstateFixture.notes")
 
-        object.__setattr__(self, "schema_version", version)
-        object.__setattr__(self, "state_id", clean_id)
-        object.__setattr__(self, "name", clean_name)
-        object.__setattr__(self, "bundle_id", clean_bundle)
-        object.__setattr__(self, "platform", clean_plat)
         object.__setattr__(self, "created_at", clean_created)
         object.__setattr__(self, "simbox_version", self.simbox_version.strip())
-        object.__setattr__(self, "source_backend", clean_backend)
-        object.__setattr__(self, "source_device", clean_device)
         object.__setattr__(self, "defaults", clean_defaults)
         object.__setattr__(self, "permissions", clean_perms)
         object.__setattr__(self, "keychain_stubs", clean_stubs)
@@ -776,40 +690,12 @@ class SimstateFixture:
         unknown = sorted(set(data.keys()) - _SIMSTATE_ALLOWED_KEYS)
         if unknown:
             raise FabricError(f"Unknown keys in state.json: {', '.join(unknown)}")
-        for required in (
-            "schema_version",
-            "state_id",
-            "name",
-            "bundle_id",
-            "platform",
-            "created_at",
-            "simbox_version",
-            "redacted",
-            "member_hashes",
-        ):
+        for required in _REQUIRED_FIELDS:
             if required not in data:
                 raise FabricError(f"Missing required field {required!r} in state.json")
-        return cls(
-            schema_version=data["schema_version"],
-            state_id=data["state_id"],
-            parent_state_id=data.get("parent_state_id"),
-            parent_sha256=data.get("parent_sha256"),
-            name=data["name"],
-            bundle_id=data["bundle_id"],
-            platform=data["platform"],
-            created_at=data["created_at"],
-            simbox_version=data["simbox_version"],
-            redacted=data["redacted"],
-            source_backend=data.get("source_backend"),
-            source_device=data.get("source_device"),
-            defaults=data.get("defaults", {}),
-            permissions=data.get("permissions", {}),
-            keychain_stubs=data.get("keychain_stubs", {}),
-            member_hashes=data["member_hashes"],
-            notes=data.get("notes", ""),
-            synthetic_keychain=items,
-            environment=environment,
-        )
+        fields = {key: data[key] for key in _REQUIRED_FIELDS}
+        fields.update((key, data[key]) for key in _OPTIONAL_FIELDS if key in data)
+        return cls(**fields, synthetic_keychain=items, environment=environment)
 
 
 @dataclass(frozen=True)
@@ -1037,11 +923,7 @@ def create_simstate(
     """
     dest = validate_driver_path(dest_path, "dest_path")
     clean_bundle = validate_driver_bundle_id(bundle_id)
-    if os.path.lexists(dest):
-        if dest.is_symlink():
-            raise FabricError(f"Refusing to overwrite symlink destination: {dest}")
-        if dest.is_dir():
-            raise FabricError(f"Destination path is a directory: {dest}")
+    BundleArchive.check_destination(dest)
     if not isinstance(redact, bool):
         raise FabricError("redact must be a bool")
     if not isinstance(defaults_encoded, bool):
@@ -1068,22 +950,12 @@ def create_simstate(
                 continue
             embedded[clean_member] = raw_bytes
 
-    _validate_no_path_tree_conflicts(embedded.keys(), label="Simstate files")
+    paths = _MemberPaths()
+    paths.add_files(embedded, "Simstate files")
 
-    prefs_member = f"files/Library/Preferences/{clean_bundle}.plist"
-    prefs_member_cf = _fold_member_path(prefs_member)
     if redact:
-        matching_prefs = sorted(
-            key for key in embedded if _fold_member_path(key) == prefs_member_cf
-        )
-        if len(matching_prefs) > 1:
-            raise FabricError(
-                f"Ambiguous preferences plist entries for {clean_bundle!r}: "
-                f"{', '.join(matching_prefs)}",
-                hint="Include at most one preferences plist matching the bundle_id.",
-            )
-        if len(matching_prefs) == 1:
-            actual_prefs_member = matching_prefs[0]
+        actual_prefs_member = paths.preferences_member(clean_bundle)
+        if actual_prefs_member is not None:
             raw_plist = embedded[actual_prefs_member]
             try:
                 parsed_plist = plistlib.loads(raw_plist)
@@ -1122,11 +994,7 @@ def create_simstate(
                 redacted_plist, max_depth=_MAX_JSON_DEPTH
             )
 
-    effective_defaults: dict[str, Any] = (
-        _validate_encoded_defaults_mapping(defaults)
-        if defaults_encoded
-        else _validate_raw_defaults_mapping(defaults)
-    )
+    effective_defaults = _validate_defaults(defaults, encoded=defaults_encoded)
     effective_stubs: dict[str, str] = dict(keychain_stubs) if keychain_stubs is not None else {}
     effective_notes = notes
     if redact:
@@ -1198,108 +1066,23 @@ def create_simstate(
             f"Simstate uncompressed payload ({total_uncompressed} bytes) exceeds "
             f"MAX_SIMSTATE_UNCOMPRESSED_BYTES ({MAX_SIMSTATE_UNCOMPRESSED_BYTES})"
         )
-    if fixture.defaults:
-        _validate_generated_prefs_plist_path(
-            clean_bundle,
-            embedded.keys(),
-            label="Simstate files",
-        )
-        generated_plist_bytes = len(
-            serialize_plist_defaults(fixture.defaults, max_depth=_MAX_JSON_DEPTH)
-        )
-        restore_bytes = (
-            sum(
-                len(payload)
-                for key, payload in embedded.items()
-                if _fold_member_path(key) != prefs_member_cf
-            )
-            + generated_plist_bytes
-        )
-        if restore_bytes > MAX_SIMSTATE_DATA_BYTES:
-            raise FabricError(
-                f"Simstate restored payload ({restore_bytes} bytes including generated preferences "
-                f"plist) exceeds MAX_SIMSTATE_DATA_BYTES ({MAX_SIMSTATE_DATA_BYTES})"
-            )
+    paths.check_restore(
+        fixture, ((path, len(data)) for path, data in embedded.items()), "Simstate files"
+    )
 
-    try:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise FabricError(f"Failed to create parent directory {dest.parent}: {exc}") from exc
-
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=dest.parent,
-            prefix=".simstate-",
-            suffix=".tmp",
-            delete=False,
-        ) as raw_fh:
-            tmp_path = Path(raw_fh.name)
-            with (
-                gzip.GzipFile(
-                    filename="",
-                    mode="wb",
-                    fileobj=raw_fh,
-                    compresslevel=6,
-                    mtime=0,
-                ) as gz_fh,
-                tarfile.open(fileobj=gz_fh, mode="w|", format=tarfile.PAX_FORMAT) as tf,
-            ):
-                for member_name, payload in sorted(archive_entries.items()):
-                    info = tarfile.TarInfo(name=member_name)
-                    info.size = len(payload)
-                    info.mtime = 0
-                    info.uid = 0
-                    info.gid = 0
-                    info.uname = ""
-                    info.gname = ""
-                    info.mode = 0o600 if member_name in _FIXTURE_MEMBERS else 0o644
-                    info.type = tarfile.REGTYPE
-                    info.pax_headers = {}
-                    tf.addfile(info, io.BytesIO(payload))
-            raw_fh.flush()
-            wire_size = raw_fh.tell()
-            if wire_size > MAX_SIMSTATE_WIRE_BYTES:
-                raise FabricError(
-                    f"Compressed simstate archive ({wire_size} bytes) exceeds "
-                    f"MAX_SIMSTATE_WIRE_BYTES ({MAX_SIMSTATE_WIRE_BYTES})"
-                )
-            os.fsync(raw_fh.fileno())
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, dest)
-        tmp_path = None
-        fsync_dir(dest.parent)
-    except FabricError:
-        raise
-    except (OSError, tarfile.TarError, zlib.error) as exc:
-        raise FabricError(f"Failed to write simstate archive {dest}: {exc}") from exc
-    finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-
+    _archive().write(dest, archive_entries)
     return fixture
 
 
-def _open_staged_file(stage_dir: Path, rel_path: str) -> int:
-    parts = rel_path.split("/")
-    cur = stage_dir
-    for dirname in parts[:-1]:
-        cur = cur / dirname
-        if os.path.lexists(cur):
-            if cur.is_symlink() or not cur.is_dir():
-                raise FabricError(f"Unsafe staged parent path in simstate extraction: {cur}")
-        else:
-            os.mkdir(cur, 0o755)
-    target = cur / parts[-1]
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
+def _archive() -> BundleArchive:
+    return BundleArchive(
+        "simstate",
+        MAX_SIMSTATE_WIRE_BYTES,
+        MAX_SIMSTATE_UNCOMPRESSED_BYTES,
+        MAX_SIMSTATE_MEMBERS,
+        _StateLimitError,
+        _FIXTURE_MEMBERS,
     )
-    return os.open(target, flags, 0o600 if rel_path in _FIXTURE_MEMBERS else 0o644)
 
 
 def _stream_verify_simstate(
@@ -1309,176 +1092,42 @@ def _stream_verify_simstate(
     extract_overrides: bool = True,
 ) -> SimstateFixture:
     """Stream-verify a ``.simstate`` tar.gz bundle without ever calling ``tar.getmembers()``."""
-    wire_limit = MAX_SIMSTATE_WIRE_BYTES
-    uncompressed_limit = MAX_SIMSTATE_UNCOMPRESSED_BYTES
-    member_limit = MAX_SIMSTATE_MEMBERS
+    archive = _archive()
     json_limit = MAX_SIMSTATE_JSON_BYTES
-    decompressed_stream_limit = (
-        uncompressed_limit + member_limit * _TAR_HEADER_OVERHEAD_PER_MEMBER + _TAR_TRAILER_OVERHEAD
-    )
-
-    open_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    try:
-        fd = os.open(bundle_path, open_flags)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise FabricError(
-                f"Refusing to read simstate through symlink: {bundle_path}",
-                hint="Pass the real path to a regular .simstate file.",
-            ) from exc
-        raise FabricError(f"Failed to open simstate archive {bundle_path}: {exc}") from exc
-
     state_json_bytes: bytes | None = None
     overrides: dict[str, bytes] = {}
     actual_hashes: dict[str, str] = {}
     actual_sizes: dict[str, int] = {}
-    seen_paths: dict[str, str] = {}
-    seen_dirs: dict[str, str] = {}
-    member_count = 0
+    paths = _MemberPaths()
     total_uncompressed = 0
-
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise FabricError(f"Simstate archive is not a regular file: {bundle_path}")
-        if st.st_size > wire_limit:
-            raise FabricError(
-                f"Simstate archive wire size ({st.st_size} bytes) exceeds "
-                f"MAX_SIMSTATE_WIRE_BYTES ({wire_limit})"
+    with archive.open(bundle_path) as tf:
+        for member in archive.members(tf):
+            norm_path = _normalize_tar_member_path(member.name)
+            paths.add(norm_path, "Simstate archive")
+            archive.check_total(total_uncompressed + member.size)
+            is_override = norm_path in _FIXTURE_MEMBERS
+            is_json = is_override or norm_path == "state.json"
+            if is_json and member.size > json_limit:
+                raise FabricError(
+                    f"Simstate {norm_path} ({member.size} bytes) exceeds "
+                    f"MAX_SIMSTATE_JSON_BYTES ({json_limit})"
+                )
+            digest, data = archive.read_member(
+                tf,
+                member,
+                norm_path,
+                None if is_override and not extract_overrides else stage_dir,
+                buffer=is_json,
+                previous=total_uncompressed,
             )
-
-        with os.fdopen(fd, "rb") as raw_fh:
-            fd = -1
-            with (
-                _BoundedStateStream(raw_fh, wire_limit, label="wire archive") as bounded_wire,
-                gzip.GzipFile(fileobj=bounded_wire, mode="rb") as gz_fh,
-                _BoundedStateStream(
-                    gz_fh, decompressed_stream_limit, label="decompressed stream"
-                ) as bounded_decomp,
-            ):
-                with tarfile.open(fileobj=bounded_decomp, mode="r|") as tf:
-                    while True:
-                        member = tf.next()
-                        if member is None:
-                            break
-                        member_count += 1
-                        if member_count > member_limit:
-                            raise FabricError(
-                                f"Simstate archive exceeds MAX_SIMSTATE_MEMBERS ({member_limit})"
-                            )
-                        if member.issym():
-                            raise FabricError(
-                                f"Simstate archive contains disallowed symlink: {member.name!r}"
-                            )
-                        if member.islnk():
-                            raise FabricError(
-                                f"Simstate archive contains disallowed hardlink: {member.name!r}"
-                            )
-                        if member.ischr() or member.isblk() or member.isfifo():
-                            raise FabricError(
-                                "Simstate archive contains disallowed special node: "
-                                f"{member.name!r}"
-                            )
-                        if not member.isreg():
-                            raise FabricError(
-                                "Simstate archive contains disallowed non-regular member "
-                                f"{member.name!r} (type={member.type!r})"
-                            )
-                        if member.size < 0:
-                            raise FabricError(
-                                f"Simstate archive member {member.name!r} has negative size"
-                            )
-
-                        norm_path = _normalize_tar_member_path(member.name)
-                        _register_member_path_no_conflict(
-                            norm_path,
-                            seen_paths,
-                            seen_dirs,
-                            label="Simstate archive",
-                        )
-
-                        total_uncompressed += member.size
-                        if total_uncompressed > uncompressed_limit:
-                            raise FabricError(
-                                "Simstate uncompressed payload exceeds "
-                                f"MAX_SIMSTATE_UNCOMPRESSED_BYTES ({uncompressed_limit})"
-                            )
-
-                        is_override = norm_path in _FIXTURE_MEMBERS
-                        is_json = is_override or norm_path == "state.json"
-                        if is_json and member.size > json_limit:
-                            raise FabricError(
-                                f"Simstate {norm_path} ({member.size} bytes) exceeds "
-                                f"MAX_SIMSTATE_JSON_BYTES ({json_limit})"
-                            )
-
-                        extracted = tf.extractfile(member)
-                        if extracted is None:
-                            raise FabricError(f"Failed to read member {norm_path!r} from simstate")
-
-                        hasher = hashlib.sha256()
-                        buf = bytearray() if is_json else None
-                        out_fd = (
-                            _open_staged_file(stage_dir, norm_path)
-                            if stage_dir is not None and (not is_override or extract_overrides)
-                            else -1
-                        )
-                        bytes_read = 0
-                        try:
-                            while True:
-                                chunk = extracted.read(_STREAM_CHUNK_BYTES)
-                                if not chunk:
-                                    break
-                                bytes_read += len(chunk)
-                                if bytes_read > member.size:
-                                    raise FabricError(
-                                        f"Simstate member {norm_path!r} exceeded declared size"
-                                    )
-                                hasher.update(chunk)
-                                if buf is not None:
-                                    buf.extend(chunk)
-                                if out_fd >= 0:
-                                    view = memoryview(chunk)
-                                    written = 0
-                                    while written < len(view):
-                                        written += os.write(out_fd, view[written:])
-                            if bytes_read != member.size:
-                                raise FabricError(
-                                    f"Truncated simstate member {norm_path!r}: "
-                                    f"expected {member.size} bytes, got {bytes_read}"
-                                )
-                            if out_fd >= 0:
-                                os.fsync(out_fd)
-                        finally:
-                            extracted.close()
-                            if out_fd >= 0:
-                                os.close(out_fd)
-
-                        if norm_path == "state.json" and buf is not None:
-                            state_json_bytes = bytes(buf)
-                        elif buf is not None:
-                            overrides[norm_path] = bytes(buf)
-                        else:
-                            actual_hashes[norm_path] = hasher.hexdigest()
-                            actual_sizes[norm_path] = member.size
-
-                # Drain trailing tar/gzip blocks so CRC32/ISIZE and EOF are verified.
-                while bounded_decomp.read(_STREAM_CHUNK_BYTES):
-                    pass
-    except _StateLimitError:
-        raise
-    except FabricError:
-        raise
-    except (OSError, tarfile.TarError, zlib.error, EOFError) as exc:
-        raise FabricError(f"Corrupt or unreadable simstate archive {bundle_path}: {exc}") from exc
-    finally:
-        if fd >= 0:
-            os.close(fd)
+            total_uncompressed += member.size
+            if norm_path == "state.json":
+                state_json_bytes = data
+            elif data is not None:
+                overrides[norm_path] = data
+            else:
+                actual_hashes[norm_path] = digest
+                actual_sizes[norm_path] = member.size
 
     if state_json_bytes is None:
         raise FabricError(f"Simstate archive {bundle_path} is missing required state.json manifest")
@@ -1509,31 +1158,7 @@ def _stream_verify_simstate(
                 f"expected {expected_digest}, got {actual_digest}"
             )
 
-    if fixture.defaults:
-        _validate_generated_prefs_plist_path(
-            fixture.bundle_id,
-            actual_hashes.keys(),
-            label="Simstate archive",
-        )
-        prefs_member = f"files/Library/Preferences/{fixture.bundle_id}.plist"
-        prefs_member_cf = _fold_member_path(prefs_member)
-        generated_plist_bytes = len(
-            serialize_plist_defaults(fixture.defaults, max_depth=_MAX_JSON_DEPTH)
-        )
-        restore_bytes = (
-            sum(
-                size
-                for path, size in actual_sizes.items()
-                if _fold_member_path(path) != prefs_member_cf
-            )
-            + generated_plist_bytes
-        )
-        if restore_bytes > MAX_SIMSTATE_DATA_BYTES:
-            raise FabricError(
-                f"Simstate restored payload ({restore_bytes} bytes including generated preferences "
-                f"plist) exceeds MAX_SIMSTATE_DATA_BYTES ({MAX_SIMSTATE_DATA_BYTES})"
-            )
-
+    paths.check_restore(fixture, actual_sizes.items(), "Simstate archive")
     return fixture
 
 
@@ -1628,7 +1253,7 @@ def _strict_value_equal(left: Any, right: Any) -> bool:
     if type(left) is not type(right):
         return False
     if isinstance(left, Mapping):
-        if set(left.keys()) != set(right.keys()):
+        if left.keys() != right.keys():
             return False
         return all(_strict_value_equal(left[k], right[k]) for k in left)
     if isinstance(left, list):
@@ -1638,53 +1263,43 @@ def _strict_value_equal(left: Any, right: Any) -> bool:
     return bool(left == right)
 
 
+class _KeyDiff[K](NamedTuple):
+    added: tuple[K, ...]
+    removed: tuple[K, ...]
+    changed: tuple[K, ...]
+
+
+def _diff_keys[K: (str, tuple[str, str]), V](
+    left: dict[K, V], right: dict[K, V], equal: Callable[[V, V], bool]
+) -> _KeyDiff[K]:
+    added = tuple(sorted(k for k in right if k not in left))
+    removed = tuple(sorted(k for k in left if k not in right))
+    changed = tuple(sorted(k for k, v in left.items() if k in right and not equal(v, right[k])))
+    return _KeyDiff(added, removed, changed)
+
+
+def _changed_keys(left: dict[str, str], right: dict[str, str]) -> tuple[str, ...]:
+    return tuple(sorted(k for k in left.keys() | right.keys() if left.get(k) != right.get(k)))
+
+
 def diff_simstates(left_path: Path | str, right_path: Path | str) -> SimstateDiff:
     """Verify and compute a type-aware semantic diff between two ``.simstate`` archives."""
     left = load_simstate(left_path)
     right = load_simstate(right_path)
 
-    left_files = left.member_hashes
-    right_files = right.member_hashes
-    added_files = tuple(sorted(set(right_files) - set(left_files)))
-    removed_files = tuple(sorted(set(left_files) - set(right_files)))
-    common_files = sorted(set(left_files) & set(right_files))
-    modified_files = tuple(
-        k for k in common_files if not hmac.compare_digest(left_files[k], right_files[k])
+    files = _diff_keys(left.member_hashes, right.member_hashes, hmac.compare_digest)
+    defaults = _diff_keys(left.defaults, right.defaults, _strict_value_equal)
+    keychain = _diff_keys(
+        {item.key: item.to_dict() for item in left.synthetic_keychain},
+        {item.key: item.to_dict() for item in right.synthetic_keychain},
+        operator.eq,
     )
-    unchanged_count = len(common_files) - len(modified_files)
+    perms_changed = {
+        k: (left.permissions.get(k), right.permissions.get(k))
+        for k in _changed_keys(left.permissions, right.permissions)
+    }
+    stubs_changed = _changed_keys(left.keychain_stubs, right.keychain_stubs)
 
-    left_defs = left.defaults
-    right_defs = right.defaults
-    defs_added = tuple(sorted(set(right_defs) - set(left_defs)))
-    defs_removed = tuple(sorted(set(left_defs) - set(right_defs)))
-    defs_changed = tuple(
-        sorted(
-            k
-            for k in set(left_defs) & set(right_defs)
-            if not _strict_value_equal(left_defs[k], right_defs[k])
-        )
-    )
-
-    perms_changed: dict[str, tuple[str | None, str | None]] = {}
-    for svc in sorted(set(left.permissions) | set(right.permissions)):
-        lv = left.permissions.get(svc)
-        rv = right.permissions.get(svc)
-        if lv != rv:
-            perms_changed[svc] = (lv, rv)
-
-    stubs_changed = tuple(
-        sorted(
-            k
-            for k in set(left.keychain_stubs) | set(right.keychain_stubs)
-            if left.keychain_stubs.get(k) != right.keychain_stubs.get(k)
-        )
-    )
-
-    before = {item.key: item.to_dict() for item in left.synthetic_keychain}
-    after = {item.key: item.to_dict() for item in right.synthetic_keychain}
-    added = tuple(sorted(after.keys() - before.keys()))
-    removed = tuple(sorted(before.keys() - after.keys()))
-    changed = tuple(sorted(k for k in before.keys() & after.keys() if before[k] != after[k]))
     left_env = (left.environment or SimstateEnvironment()).to_dict()
     right_env = (right.environment or SimstateEnvironment()).to_dict()
     env_changed = tuple(sorted(k for k in left_env if left_env[k] != right_env[k]))
@@ -1695,18 +1310,15 @@ def diff_simstates(left_path: Path | str, right_path: Path | str) -> SimstateDif
 
     bundle_changed = left.bundle_id != right.bundle_id
     platform_changed = left.platform != right.platform
-    identical = (
-        not bundle_changed
-        and not platform_changed
-        and not added_files
-        and not removed_files
-        and not modified_files
-        and not defs_added
-        and not defs_removed
-        and not defs_changed
-        and not perms_changed
-        and not stubs_changed
-        and not (added or removed or changed or env_changed)
+    identical = not (
+        bundle_changed
+        or platform_changed
+        or any(files)
+        or any(defaults)
+        or any(keychain)
+        or perms_changed
+        or stubs_changed
+        or env_changed
     )
     return SimstateDiff(
         left_state_id=left.state_id,
@@ -1715,19 +1327,19 @@ def diff_simstates(left_path: Path | str, right_path: Path | str) -> SimstateDif
         right_bundle_id=right.bundle_id,
         bundle_id_changed=bundle_changed,
         platform_changed=platform_changed,
-        added_files=added_files,
-        removed_files=removed_files,
-        modified_files=modified_files,
-        unchanged_file_count=unchanged_count,
-        defaults_added=defs_added,
-        defaults_removed=defs_removed,
-        defaults_changed=defs_changed,
+        added_files=files.added,
+        removed_files=files.removed,
+        modified_files=files.changed,
+        unchanged_file_count=len(left.member_hashes) - len(files.removed) - len(files.changed),
+        defaults_added=defaults.added,
+        defaults_removed=defaults.removed,
+        defaults_changed=defaults.changed,
         permissions_changed=perms_changed,
         keychain_stubs_changed=stubs_changed,
         identical=identical,
-        synthetic_keychain_added=added,
-        synthetic_keychain_removed=removed,
-        synthetic_keychain_changed=changed,
+        synthetic_keychain_added=keychain.added,
+        synthetic_keychain_removed=keychain.removed,
+        synthetic_keychain_changed=keychain.changed,
         environment_changed=env_changed,
     )
 

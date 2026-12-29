@@ -11,6 +11,7 @@ import stat
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
+from simbox.core.fs import unlock_and_close
 from simbox.errors import EngineInstallError
 from simbox.paths import SimboxPaths
 
@@ -20,6 +21,22 @@ ENGINE_INSTALL_LOCK_NAME = ".install.lock"
 # Older source installers still publish into this engine directory during upgrades.
 LEGACY_SOURCE_INSTALL_LOCK_NAME = ".source-install.lock"
 SHARED_SOURCE_INSTALL_LOCK_NAME = ".simbox-source-install.lock"
+
+
+def prepare_engine_dir(paths: SimboxPaths) -> None:
+    """Create the simbox directories, refusing a symlinked engine directory."""
+    if os.path.islink(paths.engine_dir):
+        raise EngineInstallError(
+            f"Refusing symlinked engine directory: {paths.engine_dir}",
+            hint="Use a regular directory for SIMBOX_HOME/engine.",
+        )
+    try:
+        paths.ensure_dirs()
+    except OSError as exc:
+        raise EngineInstallError(
+            f"Failed to prepare simbox directories under {paths.home}: {exc}",
+            hint="Check directory permissions or set SIMBOX_HOME to a writable path.",
+        ) from exc
 
 
 @contextlib.contextmanager
@@ -41,7 +58,6 @@ def acquire_dir_lock(
     )
     dir_fd = -1
     fd = -1
-    acquired = False
     try:
         try:
             dir_fd = os.open(lock_dir, dir_flags)
@@ -112,7 +128,6 @@ def acquire_dir_lock(
                     f"Failed to acquire {lock_label} lock {lock_path}: {exc}",
                     hint="Verify filesystem lock support and permissions.",
                 ) from exc
-            acquired = True
     except BaseException:
         if dir_fd >= 0:
             with contextlib.suppress(OSError):
@@ -125,12 +140,7 @@ def acquire_dir_lock(
     try:
         yield
     finally:
-        if acquired:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
+        unlock_and_close(fd)
 
 
 @contextlib.contextmanager

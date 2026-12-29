@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import contextlib
 import errno
-import fcntl
 import hashlib
 import http.client
 import io
@@ -22,13 +21,21 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from simbox._png import parse_and_validate_png_bytes
-from simbox.core.fs import atomic_write_bytes, atomic_write_json, read_bounded_regular_bytes
+from simbox.core.fs import (
+    LockFileTypeError,
+    atomic_write_bytes,
+    atomic_write_json,
+    open_locked,
+    read_bounded_regular_bytes,
+    unlock_and_close,
+)
+from simbox.core.fs import fsync_dir_strict as _fsync_dir_strict
 from simbox.core.net import read_bounded_stream
 from simbox.core.subproc import run_process_group_bounded
 from simbox.core.validate import has_control_chars, has_surrogates, strict_json_loads
@@ -43,7 +50,7 @@ from simbox.fabric.cas_transfer import (
     unpack_and_import_artifact_archive,
     validate_cas_artifact_id,
 )
-from simbox.fabric.drivers import build_default_registry
+from simbox.fabric.drivers.registry import build_default_registry
 from simbox.fabric.mesh_protocol import (
     DEFAULT_EXEC_TIMEOUT_SECONDS,
     DEFAULT_INSTALL_EXEC_TIMEOUT_SECONDS,
@@ -59,6 +66,7 @@ from simbox.fabric.mesh_protocol import (
     MeshJobRequest,
     MeshJobResult,
     MeshOperationError,
+    build_step_env,
     check_mandatory_step_provenance,
     decode_and_validate_mesh_png,
     normalize_console_origin,
@@ -79,7 +87,6 @@ from simbox.fabric.mesh_protocol import (
     validate_request_digest,
     validate_session_id,
     validate_step_command,
-    validate_step_env,
     validate_worker_token,
     verify_git_source_rev,
 )
@@ -125,7 +132,6 @@ _BACKEND_PREFERENCE: tuple[BackendKind, ...] = (
     BackendKind.LINUX_X86SIM,
     BackendKind.LINUX_KVM_VM,
     BackendKind.ANDROID,
-    BackendKind.MAC_TART_VM,
     BackendKind.PHYSICAL_IOS,
 )
 _BACKEND_RANK: dict[BackendKind, int] = {b: i for i, b in enumerate(_BACKEND_PREFERENCE)}
@@ -134,44 +140,15 @@ _CAS_STREAM_CHUNK_BYTES = 64 * 1024
 _ALLOWED_REMOTE_TOOLS: frozenset[str] = frozenset(
     {"swift", "xcodebuild", "xcrun", "xtool", "simbox", "gradle"}
 )
-_SAFE_PASSTHROUGH_ENV_EXACT: frozenset[str] = frozenset(
-    {
-        "PATH",
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "LANG",
-        "TMPDIR",
-        "TEMP",
-        "TMP",
-        "TERM",
-        "DEVELOPER_DIR",
-        "ANDROID_HOME",
-        "ANDROID_SDK_ROOT",
-        "JAVA_HOME",
-    }
-)
-_SAFE_PASSTHROUGH_ENV_PREFIXES: tuple[str, ...] = ("XDG_", "SWIFT_")
-_SENSITIVE_ENV_SUBSTRINGS: tuple[str, ...] = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY")
-
-
-_NON_INSTALLABLE_BACKENDS: frozenset[BackendKind] = frozenset({BackendKind.MAC_TART_VM})
 
 
 def compute_worker_mesh_features(
     *,
     allow_remote_exec: bool = False,
     exec_root: Path | None = None,
-    backend: BackendKind | None = None,
 ) -> tuple[str, ...]:
-    """Return canonical mesh feature flags advertised by this worker.
-
-    Omits ``cas-install`` for backends whose ``install_app()`` is unsupported
-    (such as ``mac-tart-vm``).
-    """
-    features: list[str] = []
-    if backend is None or backend not in _NON_INSTALLABLE_BACKENDS:
-        features.append("cas-install")
+    """Return canonical mesh feature flags advertised by this worker."""
+    features = ["cas-install"]
     if allow_remote_exec and exec_root is not None:
         features.append("run-step")
     return validate_mesh_features(features)
@@ -196,15 +173,6 @@ class MeshLeaseSuperseded(MeshOperationError):
 
     def __init__(self, message: str, *, hint: str | None = None) -> None:
         super().__init__(message, code="stale_lease", http_status=409, hint=hint)
-
-
-def _fsync_dir_strict(directory: Path) -> None:
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    fd = os.open(directory, flags)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def _sanitize_worker_labels(labels: Sequence[object]) -> tuple[str, ...]:
@@ -250,28 +218,61 @@ class _WorkerOpEntry:
     artifact_upload_pending: bool = False
 
     def to_persisted_dict(self) -> dict[str, Any]:
-        return {
-            "op_id": self.op_id,
-            "job_id": self.job_id,
-            "op": self.op,
-            "request_digest": self.request_digest,
-            "session_id": self.session_id,
-            "lease_generation": self.lease_generation,
-            "state": self.state,
-            "acked": self.acked,
-            "seq": self.seq,
-            "exec_ms": self.exec_ms,
-            "result_ok": self.result_ok,
-            "outcome": self.outcome,
-            "detail": self.detail,
-            "data": sanitize_json_data(self.data),
-            "error": self.error,
-            "error_type": self.error_type,
-            "frame_stored": self.frame_stored,
-            "compacted": self.compacted,
-            "delivery_abandoned": self.delivery_abandoned,
-            "artifact_upload_pending": self.artifact_upload_pending,
-        }
+        return vars(self) | {"data": sanitize_json_data(self.data)}
+
+
+def _journal_error(message: str) -> MeshOperationError:
+    return MeshOperationError(message, code="journal_unavailable")
+
+
+def _saved_entry(raw_id: str, item: object) -> _WorkerOpEntry:
+    """Read one saved journal entry, refusing anything this worker could not have written."""
+    if not isinstance(item, Mapping):
+        raise _journal_error(f"Corrupt worker journal entry {raw_id!r}")
+    op_id = validate_op_id(raw_id)
+    state = item.get("state")
+    if not isinstance(state, str) or state not in _JOURNAL_STATES:
+        raise _journal_error(f"Invalid worker journal state {state!r} for {op_id!r}")
+    op = item.get("op")
+    if not isinstance(op, str) or op not in VALID_MESH_OPS:
+        raise _journal_error(f"Invalid worker journal op {op!r} for {op_id!r}")
+    seq = item.get("seq", 0)
+    if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
+        raise _journal_error(f"Invalid worker journal seq for {op_id!r}")
+    acked = item.get("acked", False)
+    if not isinstance(acked, bool):
+        raise _journal_error(f"Invalid worker journal acked flag for {op_id!r}")
+    exec_ms = item.get("exec_ms")
+    if exec_ms is not None and (isinstance(exec_ms, bool) or not isinstance(exec_ms, (int, float))):
+        raise _journal_error(f"Invalid worker journal exec_ms for {op_id!r}")
+
+    def text(key: str) -> str | None:
+        value = item.get(key)
+        return value if isinstance(value, str) else None
+
+    data, outcome, result_ok = item.get("data"), item.get("outcome"), item.get("result_ok")
+    return _WorkerOpEntry(
+        op_id=op_id,
+        op=op,
+        state=state,
+        acked=acked,
+        seq=seq,
+        exec_ms=sanitize_optional_timing_ms(exec_ms),
+        lease_generation=validate_lease_generation(item.get("lease_generation")),
+        job_id=validate_job_id(item.get("job_id")),
+        request_digest=validate_request_digest(item.get("request_digest")),
+        session_id=validate_session_id(item.get("session_id")),
+        result_ok=result_ok if isinstance(result_ok, bool) else None,
+        outcome=validate_mesh_outcome(outcome) if outcome is not None else None,
+        detail=text("detail") or "",
+        data=sanitize_json_data(dict(data)) if isinstance(data, Mapping) else {},
+        error=text("error"),
+        error_type=text("error_type"),
+        frame_stored=bool(item.get("frame_stored", False)),
+        compacted=bool(item.get("compacted", False)),
+        delivery_abandoned=bool(item.get("delivery_abandoned", False)),
+        artifact_upload_pending=bool(item.get("artifact_upload_pending", False)),
+    )
 
 
 class WorkerOpJournal:
@@ -329,41 +330,36 @@ class WorkerOpJournal:
 
     def _acquire_lock(self) -> None:
         self._ensure_dir()
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-        fd = -1
         try:
-            fd = os.open(self.lock_path, flags, 0o600)
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise FabricError(f"Refusing non-regular worker lock file {self.lock_path}")
-            os.chmod(self.lock_path, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self._lock_fd = fd
-            fd = -1
+            self._lock_fd = open_locked(self.lock_path, private=True, blocking=False)
+        except LockFileTypeError as exc:
+            raise FabricError(f"Refusing non-regular worker lock file {self.lock_path}") from exc
         except BlockingIOError as exc:
             raise MeshOperationError(
                 f"Another Simbox mesh worker already owns local journal {self.journal_path}",
                 code="worker_locked",
-                http_status=409,
                 hint="Stop the other 'simbox join' process for this node before starting another.",
             ) from exc
         except OSError as exc:
             raise FabricError(f"Failed to acquire worker journal lock: {exc}") from exc
-        finally:
-            if fd != -1:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
 
     def close(self) -> None:
         fd = self._lock_fd
         self._lock_fd = None
-        if fd is not None:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
-                os.close(fd)
+        unlock_and_close(fd)
 
     def _frame_path(self, op_id: str) -> Path:
         return self.frames_dir / self.node_id / f"{validate_op_id(op_id)}.png"
+
+    def _drop_frame(self, op_id: str) -> None:
+        with contextlib.suppress(OSError):
+            self._frame_path(op_id).unlink(missing_ok=True)
+
+    def _forget_history(self) -> None:
+        self._entries.clear()
+        self._seq = 0
+        self.last_lease_generation = None
+        self.pending_session_id = None
 
     def _load(self) -> None:
         try:
@@ -371,54 +367,34 @@ class WorkerOpJournal:
         except FileNotFoundError:
             return
         except OSError as exc:
-            raise MeshOperationError(
-                f"Failed to read worker journal {self.journal_path}: {exc}",
-                code="journal_unavailable",
-                http_status=507,
+            raise _journal_error(
+                f"Failed to read worker journal {self.journal_path}: {exc}"
             ) from exc
-
         try:
             parsed = strict_json_loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
-            raise MeshOperationError(
-                f"Corrupt worker journal {self.journal_path}: {exc}",
-                code="journal_unavailable",
-                http_status=507,
-            ) from exc
+            raise _journal_error(f"Corrupt worker journal {self.journal_path}: {exc}") from exc
 
         if not isinstance(parsed, Mapping):
-            raise MeshOperationError(
-                f"Corrupt worker journal {self.journal_path}: expected object",
-                code="journal_unavailable",
-                http_status=507,
-            )
+            raise _journal_error(f"Corrupt worker journal {self.journal_path}: expected object")
         if parsed.get("schema_version") != WORKER_JOURNAL_SCHEMA_VERSION:
-            raise MeshOperationError(
-                f"Unsupported worker journal schema_version {parsed.get('schema_version')!r}",
-                code="journal_unavailable",
-                http_status=507,
+            raise _journal_error(
+                f"Unsupported worker journal schema_version {parsed.get('schema_version')!r}"
             )
-
-        saved_origin = parsed.get("origin")
         saved_node = parsed.get("node_id")
         saved_enrollment = parsed.get("enrollment_id")
         if saved_node != self.node_id:
-            raise MeshOperationError(
-                f"Worker journal node_id mismatch ({saved_node!r} != {self.node_id!r})",
-                code="journal_unavailable",
-                http_status=507,
+            raise _journal_error(
+                f"Worker journal node_id mismatch ({saved_node!r} != {self.node_id!r})"
             )
         # If worker was re-paired to a different console origin or enrollment_id,
         # isolate cleanly so prior enrollment results can never be replayed.
-        if saved_origin != self.origin or (
+        if parsed.get("origin") != self.origin or (
             self.enrollment_id is not None
             and saved_enrollment is not None
             and saved_enrollment != self.enrollment_id
         ):
-            self._entries.clear()
-            self._seq = 0
-            self.last_lease_generation = None
-            self.pending_session_id = None
+            self._forget_history()
             return
         if self.enrollment_id is None and isinstance(saved_enrollment, str):
             self.enrollment_id = validate_enrollment_id(saved_enrollment)
@@ -433,114 +409,24 @@ class WorkerOpJournal:
 
         raw_entries = parsed.get("entries", {})
         if not isinstance(raw_entries, Mapping) or len(raw_entries) > MAX_WORKER_OPS:
-            raise MeshOperationError(
-                f"Invalid worker journal entries in {self.journal_path}",
-                code="journal_unavailable",
-                http_status=507,
-            )
-
-        loaded: dict[str, _WorkerOpEntry] = {}
-        max_seq = 0
-        max_entry_gen: int | None = None
-        for raw_id, item in raw_entries.items():
-            if not isinstance(item, Mapping):
-                raise MeshOperationError(
-                    f"Corrupt worker journal entry {raw_id!r}",
-                    code="journal_unavailable",
-                    http_status=507,
-                )
-            op_id = validate_op_id(raw_id)
-            state = item.get("state")
-            if not isinstance(state, str) or state not in _JOURNAL_STATES:
-                raise MeshOperationError(
-                    f"Invalid worker journal state {state!r} for {op_id!r}",
-                    code="journal_unavailable",
-                    http_status=507,
-                )
-            op = item.get("op")
-            if not isinstance(op, str) or op not in VALID_MESH_OPS:
-                raise MeshOperationError(
-                    f"Invalid worker journal op {op!r} for {op_id!r}",
-                    code="journal_unavailable",
-                    http_status=507,
-                )
-            seq = item.get("seq", 0)
-            if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
-                raise MeshOperationError(
-                    f"Invalid worker journal seq for {op_id!r}",
-                    code="journal_unavailable",
-                    http_status=507,
-                )
-            acked = item.get("acked", False)
-            if not isinstance(acked, bool):
-                raise MeshOperationError(
-                    f"Invalid worker journal acked flag for {op_id!r}",
-                    code="journal_unavailable",
-                    http_status=507,
-                )
-            exec_ms_raw = item.get("exec_ms")
-            if exec_ms_raw is not None and (
-                isinstance(exec_ms_raw, bool) or not isinstance(exec_ms_raw, (int, float))
-            ):
-                raise MeshOperationError(
-                    f"Invalid worker journal exec_ms for {op_id!r}",
-                    code="journal_unavailable",
-                    http_status=507,
-                )
-            clean_exec_ms = sanitize_optional_timing_ms(exec_ms_raw)
-            entry_gen = validate_lease_generation(item.get("lease_generation"))
-            raw_outcome = item.get("outcome")
-            loaded[op_id] = _WorkerOpEntry(
-                op_id=op_id,
-                job_id=validate_job_id(item.get("job_id")),
-                op=op,
-                request_digest=validate_request_digest(item.get("request_digest")),
-                session_id=validate_session_id(item.get("session_id")),
-                lease_generation=entry_gen,
-                state=state,
-                acked=acked,
-                seq=seq,
-                exec_ms=clean_exec_ms,
-                result_ok=(
-                    item.get("result_ok") if isinstance(item.get("result_ok"), bool) else None
-                ),
-                outcome=validate_mesh_outcome(raw_outcome) if raw_outcome is not None else None,
-                detail=item.get("detail", "") if isinstance(item.get("detail"), str) else "",
-                data=(
-                    sanitize_json_data(dict(item["data"]))
-                    if isinstance(item.get("data"), Mapping)
-                    else {}
-                ),
-                error=item.get("error") if isinstance(item.get("error"), str) else None,
-                error_type=(
-                    item.get("error_type") if isinstance(item.get("error_type"), str) else None
-                ),
-                frame_stored=bool(item.get("frame_stored", False)),
-                compacted=bool(item.get("compacted", False)),
-                delivery_abandoned=bool(item.get("delivery_abandoned", False)),
-                artifact_upload_pending=bool(item.get("artifact_upload_pending", False)),
-            )
-            max_seq = max(max_seq, seq)
-            max_entry_gen = entry_gen if max_entry_gen is None else max(max_entry_gen, entry_gen)
-        self._entries = loaded
-        self._seq = max_seq
-        if self.last_lease_generation is None and max_entry_gen is not None:
-            self.last_lease_generation = max_entry_gen
-        elif max_entry_gen is not None and self.last_lease_generation is not None:
-            self.last_lease_generation = max(self.last_lease_generation, max_entry_gen)
+            raise _journal_error(f"Invalid worker journal entries in {self.journal_path}")
+        loaded = [_saved_entry(raw_id, item) for raw_id, item in raw_entries.items()]
+        self._entries = {entry.op_id: entry for entry in loaded}
+        self._seq = max((entry.seq for entry in loaded), default=0)
+        generations = [entry.lease_generation for entry in loaded]
+        if self.last_lease_generation is not None:
+            generations.append(self.last_lease_generation)
+        self.last_lease_generation = max(generations, default=None)
 
     def bind_enrollment(self, enrollment_id: str) -> None:
         clean_id = validate_enrollment_id(enrollment_id)
         if self.enrollment_id is not None and self.enrollment_id != clean_id:
-            # Re-enrolled under a brand-new enrollment_id: discard prior enrollment history.
+            # Re-enrolled under a brand-new enrollment_id: discard prior enrollment history. The
+            # new ID is taken last, so an interrupted attempt is started over by the next one.
             for entry in self._entries.values():
                 if entry.frame_stored:
-                    with contextlib.suppress(OSError):
-                        self._frame_path(entry.op_id).unlink(missing_ok=True)
-            self._entries.clear()
-            self._seq = 0
-            self.last_lease_generation = None
-            self.pending_session_id = None
+                    self._drop_frame(entry.op_id)
+            self._forget_history()
             self.enrollment_id = clean_id
             self._save()
             return
@@ -572,70 +458,55 @@ class WorkerOpJournal:
         entries_copy = dict(self._entries)
         evicted_frames: list[str] = []
 
-        def _evict_one_acked() -> bool:
-            evictable = [
-                e
-                for e in entries_copy.values()
-                if (e.acked or e.delivery_abandoned) and e.state != "running"
-            ]
-            if not evictable:
-                return False
-            oldest = min(evictable, key=lambda e: e.seq)
-            del entries_copy[oldest.op_id]
-            if oldest.frame_stored:
-                evicted_frames.append(oldest.op_id)
-            return True
+        evictable = (
+            entry
+            for entry in entries_copy.values()
+            if (entry.acked or entry.delivery_abandoned) and entry.state != "running"
+        )
+        oldest = iter(sorted(evictable, key=lambda entry: entry.seq))
+
+        def evict(problem: str) -> str:
+            entry = next(oldest, None)
+            if entry is None:
+                raise _journal_error(f"Worker operation journal {problem}")
+            del entries_copy[entry.op_id]
+            if entry.frame_stored:
+                evicted_frames.append(entry.op_id)
+            return entry.op_id
 
         while len(entries_copy) > MAX_WORKER_OPS:
-            if not _evict_one_acked():
-                raise MeshOperationError(
-                    f"Worker operation journal is full ({MAX_WORKER_OPS} active/unacked entries)",
-                    code="journal_unavailable",
-                    http_status=507,
-                )
+            evict(f"is full ({MAX_WORKER_OPS} active/unacked entries)")
 
-        while True:
-            payload = {
-                "schema_version": WORKER_JOURNAL_SCHEMA_VERSION,
-                "origin": self.origin,
-                "node_id": self.node_id,
-                "enrollment_id": self.enrollment_id,
-                "last_lease_generation": self.last_lease_generation,
-                "pending_session_id": self.pending_session_id,
-                "entries": {
-                    op_id: entry.to_persisted_dict()
-                    for op_id, entry in sorted(entries_copy.items())
-                },
-            }
-            encoded_len = (
-                len(json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8")) + 1
-            )
-            if encoded_len <= MAX_OPS_JOURNAL_BYTES:
-                break
-            if not _evict_one_acked():
-                raise MeshOperationError(
-                    f"Worker operation journal exceeds {MAX_OPS_JOURNAL_BYTES} byte cap",
-                    code="journal_unavailable",
-                    http_status=507,
-                )
+        entries = {key: entry.to_persisted_dict() for key, entry in sorted(entries_copy.items())}
+        payload = {
+            "schema_version": WORKER_JOURNAL_SCHEMA_VERSION,
+            "origin": self.origin,
+            "node_id": self.node_id,
+            "enrollment_id": self.enrollment_id,
+            "last_lease_generation": self.last_lease_generation,
+            "pending_session_id": self.pending_session_id,
+            "entries": entries,
+        }
+        size = len(json.dumps(payload, sort_keys=True, allow_nan=False)) + 1
+        while size > MAX_OPS_JOURNAL_BYTES:
+            key = evict(f"exceeds {MAX_OPS_JOURNAL_BYTES} byte cap")
+            # With default ASCII JSON the two braces count as the ", " separator,
+            # except when the empty object keeps both braces.
+            size -= len(json.dumps({key: entries.pop(key)}, allow_nan=False))
+            if not entries:
+                size += 2
 
         try:
             if os.path.lexists(self.journal_path) and not stat.S_ISREG(
                 os.lstat(self.journal_path).st_mode
             ):
-                raise MeshOperationError(
-                    f"Refusing non-regular worker journal path {self.journal_path}",
-                    code="journal_unavailable",
-                    http_status=507,
+                raise _journal_error(
+                    f"Refusing non-regular worker journal path {self.journal_path}"
                 )
             atomic_write_json(self.journal_path, payload, indent=None, mode=0o600)
-        except MeshOperationError:
-            raise
         except OSError as exc:
-            raise MeshOperationError(
-                f"Failed to persist worker journal {self.journal_path}: {exc}",
-                code="journal_unavailable",
-                http_status=507,
+            raise _journal_error(
+                f"Failed to persist worker journal {self.journal_path}: {exc}"
             ) from exc
 
         # Journal file replacement already succeeded on disk; keep memory synchronized.
@@ -650,8 +521,7 @@ class WorkerOpJournal:
             ) from exc
 
         for op_id in evicted_frames:
-            with contextlib.suppress(OSError):
-                self._frame_path(op_id).unlink(missing_ok=True)
+            self._drop_frame(op_id)
 
     def reconcile_startup(self) -> list[_WorkerOpEntry]:
         """Mark interrupted ``running`` entries ``uncertain`` and return unacked entries."""
@@ -744,6 +614,21 @@ class WorkerOpJournal:
             raise
         return entry
 
+    def _store_frame(self, op_id: str, png_b64: str) -> None:
+        raw_png = decode_and_validate_mesh_png(png_b64)
+        self._ensure_dir()
+        node_frames_dir = self.frames_dir / self.node_id
+        for path, what in ((self.frames_dir, "frames"), (node_frames_dir, "node frames")):
+            if path.is_symlink():
+                raise _journal_error(f"Refusing symlinked worker {what} dir {path}")
+            path.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(path, 0o700)
+        try:
+            atomic_write_bytes(self._frame_path(op_id), raw_png, mode=0o600)
+            _fsync_dir_strict(node_frames_dir)
+        except OSError as exc:
+            raise _journal_error(f"Failed to persist worker frame for {op_id!r}: {exc}") from exc
+
     def record_finished(
         self,
         op_id: str,
@@ -754,53 +639,11 @@ class WorkerOpJournal:
         artifact_upload_pending: bool = False,
     ) -> _WorkerOpEntry:
         entry = self._entries[op_id]
-        frame_stored = False
-        had_prior_frame = entry.frame_stored
+        frame_stored = result.png_b64 is not None
         if result.png_b64 is not None:
-            raw_png = decode_and_validate_mesh_png(result.png_b64)
-            self._ensure_dir()
-            if self.frames_dir.is_symlink():
-                raise MeshOperationError(
-                    f"Refusing symlinked worker frames dir {self.frames_dir}",
-                    code="journal_unavailable",
-                    http_status=507,
-                )
-            self.frames_dir.mkdir(mode=0o700, exist_ok=True)
-            os.chmod(self.frames_dir, 0o700)
-            node_frames_dir = self.frames_dir / self.node_id
-            if node_frames_dir.is_symlink():
-                raise MeshOperationError(
-                    f"Refusing symlinked worker node frames dir {node_frames_dir}",
-                    code="journal_unavailable",
-                    http_status=507,
-                )
-            node_frames_dir.mkdir(mode=0o700, exist_ok=True)
-            os.chmod(node_frames_dir, 0o700)
-            try:
-                atomic_write_bytes(self._frame_path(op_id), raw_png, mode=0o600)
-                _fsync_dir_strict(node_frames_dir)
-            except OSError as exc:
-                raise MeshOperationError(
-                    f"Failed to persist worker frame for {op_id!r}: {exc}",
-                    code="journal_unavailable",
-                    http_status=507,
-                ) from exc
-            frame_stored = True
+            self._store_frame(op_id, result.png_b64)
 
-        prev = (
-            entry.state,
-            entry.outcome,
-            entry.result_ok,
-            entry.detail,
-            dict(entry.data),
-            entry.error,
-            entry.error_type,
-            entry.exec_ms,
-            entry.frame_stored,
-            entry.compacted,
-            entry.delivery_abandoned,
-            entry.artifact_upload_pending,
-        )
+        prev = vars(entry).copy()
         entry.state = result.outcome
         entry.outcome = result.outcome
         entry.result_ok = result.ok
@@ -820,27 +663,12 @@ class WorkerOpJournal:
             # Journal file already points to the updated entry/frame; do NOT delete the new frame!
             raise
         except BaseException:
-            (
-                entry.state,
-                entry.outcome,
-                entry.result_ok,
-                entry.detail,
-                entry.data,
-                entry.error,
-                entry.error_type,
-                entry.exec_ms,
-                entry.frame_stored,
-                entry.compacted,
-                entry.delivery_abandoned,
-                entry.artifact_upload_pending,
-            ) = prev
-            if frame_stored and not had_prior_frame:
-                with contextlib.suppress(OSError):
-                    self._frame_path(op_id).unlink(missing_ok=True)
+            vars(entry).update(prev | {"acked": False})
+            if frame_stored and not entry.frame_stored:
+                self._drop_frame(op_id)
             raise
-        if had_prior_frame and not frame_stored:
-            with contextlib.suppress(OSError):
-                self._frame_path(op_id).unlink(missing_ok=True)
+        if prev["frame_stored"] and not frame_stored:
+            self._drop_frame(op_id)
         return entry
 
     def mark_artifact_uploaded(self, op_id: str) -> None:
@@ -862,30 +690,25 @@ class WorkerOpJournal:
     def mark_delivery_abandoned(self, op_id: str) -> None:
         """Stop blocking startup/polling on a permanently 413-rejected completion while keeping it
         recoverable in the durable worker journal for deduplication."""
-        entry = self._entries.get(op_id)
-        if entry is None:
-            return
-        entry.delivery_abandoned = True
-        entry.artifact_upload_pending = False
-        had_frame = entry.frame_stored
-        entry.frame_stored = False
-        self._save()
-        if had_frame:
-            with contextlib.suppress(OSError):
-                self._frame_path(op_id).unlink(missing_ok=True)
+        self._settle(op_id, abandoned=True)
 
     def mark_acked(self, op_id: str) -> None:
+        self._settle(op_id, abandoned=False)
+
+    def _settle(self, op_id: str, *, abandoned: bool) -> None:
         entry = self._entries.get(op_id)
         if entry is None:
             return
-        entry.acked = True
+        if abandoned:
+            entry.delivery_abandoned = True
+        else:
+            entry.acked = True
         entry.artifact_upload_pending = False
         had_frame = entry.frame_stored
         entry.frame_stored = False
         self._save()
         if had_frame:
-            with contextlib.suppress(OSError):
-                self._frame_path(op_id).unlink(missing_ok=True)
+            self._drop_frame(op_id)
 
     def build_completion_result(self, entry: _WorkerOpEntry) -> MeshJobResult:
         png_b64: str | None = None
@@ -899,14 +722,7 @@ class WorkerOpJournal:
                 except OSError:
                     png_b64 = None
             if png_b64 is None:
-                return MeshJobResult(
-                    ok=False,
-                    op=entry.op,
-                    outcome="failed",
-                    detail="Stored screenshot frame missing from worker cache.",
-                    error="Stored screenshot frame missing from worker cache.",
-                    error_type="FabricError",
-                )
+                return _failed(entry.op, "Stored screenshot frame missing from worker cache.")
         return MeshJobResult(
             ok=bool(entry.result_ok),
             op=entry.op,
@@ -957,7 +773,7 @@ class MeshWorkerConfig:
             root_str = str(raw_root)
             if not root_str or has_control_chars(root_str) or has_surrogates(root_str):
                 raise FabricError("exec_root contains invalid characters")
-            if not raw_root.exists() or not raw_root.is_dir():
+            if not raw_root.is_dir():
                 raise FabricError(
                     f"exec_root does not exist or is not a directory: {raw_root}",
                     hint="Pass an existing workspace directory via --exec-root <dir>.",
@@ -1063,16 +879,55 @@ def select_local_worker_driver(
     return driver, chosen
 
 
-def _from_action(op: str, res: DriverActionResult) -> MeshJobResult:
+def _failed(
+    op: str,
+    message: str,
+    *,
+    error_type: str = "FabricError",
+    data: dict[str, Any] | None = None,
+) -> MeshJobResult:
+    return MeshJobResult(
+        ok=False,
+        op=op,
+        outcome="failed",
+        detail=message,
+        data=data or {},
+        error=message,
+        error_type=error_type,
+    )
+
+
+def _failed_with(op: str, exc: Exception, data: dict[str, Any] | None = None) -> MeshJobResult:
+    message = exc.message if isinstance(exc, SimboxError) else str(exc) or type(exc).__name__
+    return _failed(op, message, error_type=type(exc).__name__, data=data)
+
+
+def _from_action(
+    op: str,
+    res: DriverActionResult,
+    *,
+    data: dict[str, Any] | None = None,
+    done: str = "",
+    failed: str = "",
+    png_b64: str | None = None,
+) -> MeshJobResult:
+    data = res.data if data is None else data
     if res.ok:
-        return MeshJobResult(ok=True, op=op, outcome="completed", detail=res.detail, data=res.data)
+        return MeshJobResult(
+            ok=True,
+            op=op,
+            outcome="completed",
+            detail=res.detail or done,
+            data=data,
+            png_b64=png_b64,
+        )
     return MeshJobResult(
         ok=False,
         op=op,
         outcome="failed",
         detail=res.detail,
-        data=res.data,
-        error=res.detail or f"Driver action {op!r} failed",
+        data=data,
+        error=res.detail or failed or f"Driver action {op!r} failed",
         error_type="FabricError",
     )
 
@@ -1134,31 +989,6 @@ def _resolve_allowlisted_tool(command: Sequence[str], *, exec_root: Path) -> lis
     return [located, *clean_cmd[1:]]
 
 
-def _build_scrubbed_step_env(overrides: Mapping[str, str]) -> dict[str, str]:
-    clean_overrides = validate_step_env(overrides)
-    env: dict[str, str] = {}
-    for k, v in os.environ.items():
-        if any(s in k.upper() for s in _SENSITIVE_ENV_SUBSTRINGS):
-            continue
-        if k in _SAFE_PASSTHROUGH_ENV_EXACT or any(
-            k.startswith(p) for p in _SAFE_PASSTHROUGH_ENV_PREFIXES
-        ):
-            env[k] = v
-    env["LC_ALL"] = "C"
-    env.update(clean_overrides)
-    return env
-
-
-def _verify_exec_root_git_rev(
-    exec_root: Path, *, expected_rev: str | None, allow_dirty: bool
-) -> str | None:
-    return verify_git_source_rev(
-        exec_root,
-        expected_rev=expected_rev,
-        allow_dirty=allow_dirty,
-    )
-
-
 def _run_bounded_subprocess_group(
     argv: list[str],
     *,
@@ -1181,6 +1011,38 @@ def _run_bounded_subprocess_group(
             f"Remote step command failed: {exc.message}",
             hint="Increase exec_timeout_seconds or inspect the remote build step.",
         ) from exc
+
+
+def _artifact_headers(
+    key: str, session_id: str, lease_generation: int, op_id: str
+) -> dict[str, str]:
+    return {
+        "Authorization": f"Mesh {key}",
+        "X-Simbox-Session-Id": session_id,
+        "X-Simbox-Lease-Generation": str(lease_generation),
+        "X-Simbox-Op-Id": op_id,
+    }
+
+
+def _transfer_refused(
+    verb: str, aid: str, op_id: str, status: int, raw: bytes
+) -> MeshOperationError:
+    message, code, hint = _parse_exchange_error(raw)
+    if status == 409 and code == "stale_lease":
+        return MeshLeaseSuperseded(message or "Worker lease superseded", hint=hint)
+    return MeshOperationError(
+        f"CAS {verb} for {aid} failed with HTTP {status}" + (f": {message}" if message else ""),
+        code=code or f"http_{status}",
+        http_status=status,
+        op_id=op_id,
+        hint=hint,
+    )
+
+
+def _limit_socket_wait(sock: Any, seconds: float) -> None:
+    if sock is not None:
+        with contextlib.suppress(OSError):
+            sock.settimeout(max(0.05, seconds))
 
 
 def download_worker_artifact(
@@ -1211,62 +1073,44 @@ def download_worker_artifact(
         conn.request(
             "GET",
             f"/mesh/artifacts/{aid}",
-            headers={
-                "Authorization": f"Mesh {key}",
-                "X-Simbox-Session-Id": clean_session,
-                "X-Simbox-Lease-Generation": str(clean_gen),
-                "X-Simbox-Op-Id": clean_op_id,
-                "Accept": "application/gzip",
-                "Connection": "close",
-            },
+            headers=_artifact_headers(key, clean_session, clean_gen, clean_op_id)
+            | {"Accept": "application/gzip", "Connection": "close"},
         )
         with conn.getresponse() as resp:
             if resp.status == 401:
                 raise MeshWorkerRejected("Worker credential rejected during CAS download")
             if resp.status != 200:
-                err_raw = read_bounded_stream(
+                raw = read_bounded_stream(
                     resp, max_bytes=_MAX_RESPONSE_BYTES, deadline=deadline, url=canonical
                 )
-                err_msg, err_code, err_hint = _parse_exchange_error(err_raw)
-                if resp.status == 409 and err_code == "stale_lease":
-                    raise MeshLeaseSuperseded(err_msg or "Worker lease superseded", hint=err_hint)
-                raise MeshOperationError(
-                    f"CAS download for {aid} failed with HTTP {resp.status}"
-                    + (f": {err_msg}" if err_msg else ""),
-                    code=err_code or f"http_{resp.status}",
-                    http_status=resp.status,
-                    op_id=clean_op_id,
-                    hint=err_hint,
-                )
+                raise _transfer_refused("download", aid, clean_op_id, resp.status, raw)
             flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(tmp_path, flags, 0o600)
             try:
-                with os.fdopen(fd, "wb") as fh:
-                    fd = -1
-                    rem_time = deadline - time.monotonic()
-                    if rem_time <= 0.0:
-                        raise FabricError(f"Timed out downloading CAS artifact {aid}")
-                    if conn.sock is not None:
-                        with contextlib.suppress(OSError):
-                            conn.sock.settimeout(max(0.05, rem_time))
-                    read_bounded_stream(
-                        resp,
-                        max_bytes=MAX_CAS_WIRE_BYTES,
-                        deadline=deadline,
-                        url=f"{canonical}/mesh/artifacts/{aid}",
-                        sink=fh,
-                        sock=conn.sock,
-                    )
-                    fh.flush()
-                    os.fsync(fh.fileno())
-            finally:
-                if fd != -1:
-                    with contextlib.suppress(OSError):
-                        os.close(fd)
+                fh = os.fdopen(fd, "wb")
+            except BaseException:
+                with contextlib.suppress(OSError):  # Python may have closed it already
+                    os.close(fd)
+                raise
+            with fh:
+                rem_time = deadline - time.monotonic()
+                if rem_time <= 0.0:
+                    raise FabricError(f"Timed out downloading CAS artifact {aid}")
+                _limit_socket_wait(conn.sock, rem_time)
+                read_bounded_stream(
+                    resp,
+                    max_bytes=MAX_CAS_WIRE_BYTES,
+                    deadline=deadline,
+                    url=f"{canonical}/mesh/artifacts/{aid}",
+                    sink=fh,
+                    sock=conn.sock,
+                )
+                fh.flush()
+                os.fsync(fh.fileno())
         return unpack_and_import_artifact_archive(tmp_path, expected_artifact_id=aid, store=store)
-    except (MeshWorkerRejected, MeshLeaseSuperseded, MeshOperationError, FabricError):
+    except FabricError:
         raise
-    except (SimboxError, OSError, http.client.HTTPException, TimeoutError, ValueError) as exc:
+    except (SimboxError, OSError, http.client.HTTPException, ValueError) as exc:
         raise FabricError(f"Worker CAS download for {aid} failed: {exc}") from exc
     finally:
         conn.close()
@@ -1408,10 +1252,8 @@ def upload_worker_artifact(
         size = tmp_path.stat().st_size
         conn = _open_console_connection(canonical, timeout=clean_timeout)
         conn.putrequest("PUT", f"/mesh/artifacts/{aid}")
-        conn.putheader("Authorization", f"Mesh {key}")
-        conn.putheader("X-Simbox-Session-Id", clean_session)
-        conn.putheader("X-Simbox-Lease-Generation", str(clean_gen))
-        conn.putheader("X-Simbox-Op-Id", clean_op_id)
+        for name, value in _artifact_headers(key, clean_session, clean_gen, clean_op_id).items():
+            conn.putheader(name, value)
         conn.putheader("Content-Type", "application/gzip")
         conn.putheader("Content-Length", str(size))
         conn.putheader("Accept", "application/json")
@@ -1432,9 +1274,7 @@ def upload_worker_artifact(
                 chunk = fh.read(min(_CAS_STREAM_CHUNK_BYTES, size - sent_bytes))
                 if not chunk:
                     break
-                if conn.sock is not None:
-                    with contextlib.suppress(OSError):
-                        conn.sock.settimeout(max(0.05, rem_time))
+                _limit_socket_wait(conn.sock, rem_time)
                 try:
                     conn.send(chunk)
                 except TimeoutError:
@@ -1454,9 +1294,7 @@ def upload_worker_artifact(
         underlying_sock = conn.sock
         if early_prefix and conn.sock is not None:
             conn.sock = _PrefixedResponseSocket(conn.sock, early_prefix)
-        if underlying_sock is not None:
-            with contextlib.suppress(OSError):
-                underlying_sock.settimeout(max(0.05, rem_resp))
+        _limit_socket_wait(underlying_sock, rem_resp)
         try:
             resp = conn.getresponse()
         except (OSError, http.client.HTTPException) as resp_exc:
@@ -1476,17 +1314,7 @@ def upload_worker_artifact(
             if resp.status == 413:
                 raise MeshUploadRejected(f"Console rejected CAS artifact {aid} (HTTP 413)")
             if resp.status != 200:
-                err_msg, err_code, err_hint = _parse_exchange_error(raw)
-                if resp.status == 409 and err_code == "stale_lease":
-                    raise MeshLeaseSuperseded(err_msg or "Worker lease superseded", hint=err_hint)
-                raise MeshOperationError(
-                    f"CAS upload for {aid} failed with HTTP {resp.status}"
-                    + (f": {err_msg}" if err_msg else ""),
-                    code=err_code or f"http_{resp.status}",
-                    http_status=resp.status,
-                    op_id=clean_op_id,
-                    hint=err_hint,
-                )
+                raise _transfer_refused("upload", aid, clean_op_id, resp.status, raw)
             if not body_sent_complete:
                 if early_send_exc is not None:
                     raise early_send_exc
@@ -1513,20 +1341,12 @@ def upload_worker_artifact(
             if ack_aid != aid:
                 raise FabricError("Console CAS upload response missing verified 'artifact_id'")
             return store.get_manifest(aid)
-    except (
-        MeshWorkerRejected,
-        MeshUploadRejected,
-        MeshLeaseSuperseded,
-        MeshOperationError,
-        FabricError,
-    ):
+    except FabricError:
         raise
     except (
         SimboxError,
         OSError,
         http.client.HTTPException,
-        TimeoutError,
-        UnicodeDecodeError,
         ValueError,
         RecursionError,
     ) as exc:
@@ -1536,6 +1356,165 @@ def upload_worker_artifact(
             conn.close()
         with contextlib.suppress(OSError):
             tmp_path.unlink(missing_ok=True)
+
+
+@dataclass(frozen=True)
+class _ConsoleLink:
+    """The leased job on whose behalf artifacts are copied from or to the console."""
+
+    origin: str
+    key: str
+    session_id: str
+    lease_generation: int
+    op_id: str
+
+    def download(self, artifact_id: str, store: ArtifactStore) -> None:
+        download_worker_artifact(**vars(self), artifact_id=artifact_id, store=store)
+
+    def upload(self, artifact_id: str, store: ArtifactStore) -> None:
+        upload_worker_artifact(**vars(self), artifact_id=artifact_id, store=store)
+
+
+def _take_screenshot(
+    driver: SimboxDriver, device: str, *, work_dir: Path, timeout: float
+) -> MeshJobResult:
+    work_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".mesh-shot-", dir=work_dir) as tmp:
+        frame_path = Path(tmp) / "frame.png"
+        res = driver.screenshot(device, frame_path, timeout=timeout)
+        if not res.ok:
+            return _from_action("screenshot", res)
+        raw = read_bounded_regular_bytes(frame_path, MAX_MESH_FRAME_BYTES)
+        parsed, err = parse_and_validate_png_bytes(raw)
+        if parsed is None:
+            reason = err.get("reason", "malformed PNG") if isinstance(err, Mapping) else err
+            raise FabricError(f"Driver produced invalid PNG screenshot: {reason}")
+        size = {"width": parsed.width, "height": parsed.height, "size_bytes": len(raw)}
+        return _from_action(
+            "screenshot",
+            res,
+            data={**res.data, **size},
+            done=f"Captured screenshot for {device}",
+            png_b64=base64.b64encode(raw).decode("ascii"),
+        )
+
+
+def _install_artifact(
+    driver: SimboxDriver,
+    params: Mapping[str, Any],
+    *,
+    work_dir: Path,
+    open_store: Callable[[], ArtifactStore],
+    link: _ConsoleLink | None,
+) -> MeshJobResult:
+    op, device = "install_app", params["device_name"]
+    aid = validate_cas_artifact_id(params["artifact_id"])
+    timeout = validate_exec_timeout(
+        params.get("exec_timeout_seconds", DEFAULT_INSTALL_EXEC_TIMEOUT_SECONDS)
+    )
+    transfer = {"error_domain": "artifact_transfer", "artifact_id": aid}
+    store = open_store()
+    cache_hit = store.verify(aid)
+    if not cache_hit:
+        if link is None:
+            return _failed(
+                op,
+                f"CAS artifact {aid} is not cached locally and no console transport "
+                "context was supplied for download",
+                data=transfer,
+            )
+        try:
+            link.download(aid, store)
+        except (MeshWorkerRejected, MeshLeaseSuperseded):
+            raise
+        except (SimboxError, OSError, ValueError) as exc:
+            return _failed_with(op, exc, transfer)
+    kind = store.get_manifest(aid).kind
+    work_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".mesh-install-", dir=work_dir) as tmp:
+        try:
+            app = materialize_artifact_for_install(
+                store, aid, Path(tmp), artifact_name=params.get("artifact_name")
+            )
+        except (SimboxError, OSError, ValueError) as exc:
+            return _failed_with(op, exc, transfer)
+        res = driver.install_app(device, app, timeout=timeout)
+    return _from_action(
+        op,
+        res,
+        data={**res.data, "artifact_id": aid, "artifact_kind": kind, "cache_hit": cache_hit},
+        done=f"Installed artifact {aid[:12]} on {device}",
+        failed=f"Driver install_app failed on {device}",
+    )
+
+
+def _run_build_step(
+    params: Mapping[str, Any],
+    *,
+    exec_root: Path,
+    open_store: Callable[[], ArtifactStore],
+    link: _ConsoleLink | None,
+) -> MeshJobResult:
+    op, kind = "run_step", params["step_kind"]
+    root = exec_root.resolve(strict=True)
+    rel_cwd = validate_relative_exec_path(params.get("cwd", "."), field_name="cwd", allow_dot=True)
+    cwd = _resolve_contained_path(root, rel_cwd, must_exist=True)
+    if not cwd.is_dir():
+        raise FabricError(f"Step cwd {rel_cwd!r} is not a directory")
+    output = params.get("output_artifact")
+    if output is not None:
+        output = validate_relative_exec_path(output, field_name="output_artifact", allow_dot=False)
+        _resolve_contained_path(root, output, must_exist=False)
+
+    expected_rev = params.get("expected_source_rev")
+    actual_rev = verify_git_source_rev(
+        root, expected_rev=expected_rev, allow_dirty=bool(params.get("allow_dirty", False))
+    )
+    argv = _resolve_allowlisted_tool(params["command"], exec_root=root)
+    env = build_step_env(params.get("env", {}), local=False)
+    rc, stdout, stderr, out_truncated, err_truncated = _run_bounded_subprocess_group(
+        argv,
+        cwd=cwd,
+        env=env,
+        timeout_seconds=validate_exec_timeout(
+            params.get("exec_timeout_seconds", DEFAULT_EXEC_TIMEOUT_SECONDS)
+        ),
+    )
+    data: dict[str, Any] = {
+        "step_kind": kind,
+        "exit_code": rc,
+        "stdout": stdout,
+        "stderr": stderr,
+        "stdout_truncated": out_truncated,
+        "stderr_truncated": err_truncated,
+    }
+    if actual_rev is not None:
+        data["source_rev"] = actual_rev
+    if rc != 0:
+        return _failed(op, f"Remote {kind} step exited with code {rc}", data=data)
+    if output is not None:
+        if expected_rev is not None:
+            # Pin the full pre-build HEAD even for abbreviated requests.
+            # Generated outputs may themselves be untracked.
+            try:
+                verify_git_source_rev(root, expected_rev=actual_rev, allow_dirty=True)
+            except FabricError as exc:
+                return _failed_with(op, exc, data)
+        built = _resolve_contained_path(root, output, must_exist=True)
+        store = open_store()
+        stored = store.put(built, kind=params.get("output_kind"))
+        if link is not None:
+            link.upload(stored.artifact_id, store)
+        data["artifact_id"] = stored.artifact_id
+        data["artifact_kind"] = stored.kind
+        data["artifact_name"] = stored.name
+    return MeshJobResult(
+        ok=True,
+        op=op,
+        outcome="completed",
+        detail=f"Completed remote {kind} step (exit 0)",
+        data=data,
+    )
 
 
 def execute_mesh_job(
@@ -1562,6 +1541,19 @@ def execute_mesh_job(
     clean_labels = _sanitize_worker_labels(labels)
     op = request.op
     params = request.params_snapshot()
+
+    def artifact_store() -> ArtifactStore:
+        return ArtifactStore(paths or SimboxPaths(home=work_dir / "cas-home"))
+
+    link: _ConsoleLink | None = None
+    if (
+        origin is not None
+        and key is not None
+        and session_id is not None
+        and lease_generation is not None
+        and request.op_id is not None
+    ):
+        link = _ConsoleLink(origin, key, session_id, lease_generation, request.op_id)
 
     try:
         if op == "probe":
@@ -1610,7 +1602,6 @@ def execute_mesh_job(
                     by_uuid=params.get("by_uuid"),
                     allow_ambiguous_cli=params.get("allow_ambiguous_cli"),
                     expected_serials=params.get("expected_serials"),
-                    expected_tart_identity=params.get("expected_tart_identity"),
                 ),
             )
         if op == "launch_app":
@@ -1624,140 +1615,15 @@ def execute_mesh_job(
                 ),
             )
         if op == "screenshot":
-            work_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix=".mesh-shot-", dir=work_dir) as tmp:
-                frame_path = Path(tmp) / "frame.png"
-                res = driver.screenshot(
-                    params["device_name"], frame_path, timeout=request.timeout_seconds
-                )
-                if not res.ok:
-                    return _from_action(op, res)
-                raw = read_bounded_regular_bytes(frame_path, MAX_MESH_FRAME_BYTES)
-                parsed, err = parse_and_validate_png_bytes(raw)
-                if parsed is None:
-                    reason = err.get("reason", "malformed PNG") if isinstance(err, Mapping) else err
-                    raise FabricError(f"Driver produced invalid PNG screenshot: {reason}")
-                return MeshJobResult(
-                    ok=True,
-                    op=op,
-                    outcome="completed",
-                    detail=res.detail or f"Captured screenshot for {params['device_name']}",
-                    data={
-                        **res.data,
-                        "width": parsed.width,
-                        "height": parsed.height,
-                        "size_bytes": len(raw),
-                    },
-                    png_b64=base64.b64encode(raw).decode("ascii"),
-                )
+            return _take_screenshot(
+                driver,
+                params["device_name"],
+                work_dir=work_dir,
+                timeout=request.timeout_seconds,
+            )
         if op == "install_app":
-            aid = validate_cas_artifact_id(params["artifact_id"])
-            exec_timeout = validate_exec_timeout(
-                params.get("exec_timeout_seconds", DEFAULT_INSTALL_EXEC_TIMEOUT_SECONDS)
-            )
-            store = (
-                ArtifactStore(paths)
-                if paths is not None
-                else ArtifactStore(SimboxPaths(home=work_dir / "cas-home"))
-            )
-            cache_hit = store.verify(aid)
-            if not cache_hit:
-                if (
-                    origin is None
-                    or key is None
-                    or session_id is None
-                    or lease_generation is None
-                    or request.op_id is None
-                ):
-                    msg = (
-                        f"CAS artifact {aid} is not cached locally and no console transport "
-                        "context was supplied for download"
-                    )
-                    return MeshJobResult(
-                        ok=False,
-                        op=op,
-                        outcome="failed",
-                        detail=msg,
-                        data={"error_domain": "artifact_transfer", "artifact_id": aid},
-                        error=msg,
-                        error_type="FabricError",
-                    )
-                try:
-                    download_worker_artifact(
-                        origin,
-                        key,
-                        session_id=session_id,
-                        lease_generation=lease_generation,
-                        op_id=request.op_id,
-                        artifact_id=aid,
-                        store=store,
-                    )
-                except (MeshWorkerRejected, MeshLeaseSuperseded):
-                    raise
-                except (SimboxError, OSError, ValueError) as exc:
-                    msg = (
-                        exc.message
-                        if isinstance(exc, SimboxError)
-                        else (str(exc) or type(exc).__name__)
-                    )
-                    return MeshJobResult(
-                        ok=False,
-                        op=op,
-                        outcome="failed",
-                        detail=msg,
-                        data={"error_domain": "artifact_transfer", "artifact_id": aid},
-                        error=msg,
-                        error_type=type(exc).__name__,
-                    )
-            art_manifest = store.get_manifest(aid)
-            work_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix=".mesh-install-", dir=work_dir) as tmp:
-                try:
-                    materialized = materialize_artifact_for_install(
-                        store,
-                        aid,
-                        Path(tmp),
-                        artifact_name=params.get("artifact_name"),
-                    )
-                except (SimboxError, OSError, ValueError) as exc:
-                    msg = (
-                        exc.message
-                        if isinstance(exc, SimboxError)
-                        else (str(exc) or type(exc).__name__)
-                    )
-                    return MeshJobResult(
-                        ok=False,
-                        op=op,
-                        outcome="failed",
-                        detail=msg,
-                        data={"error_domain": "artifact_transfer", "artifact_id": aid},
-                        error=msg,
-                        error_type=type(exc).__name__,
-                    )
-                res = driver.install_app(params["device_name"], materialized, timeout=exec_timeout)
-            extra = {
-                **res.data,
-                "artifact_id": aid,
-                "artifact_kind": art_manifest.kind,
-                "cache_hit": cache_hit,
-            }
-            if res.ok:
-                return MeshJobResult(
-                    ok=True,
-                    op=op,
-                    outcome="completed",
-                    detail=res.detail
-                    or f"Installed artifact {aid[:12]} on {params['device_name']}",
-                    data=extra,
-                )
-            return MeshJobResult(
-                ok=False,
-                op=op,
-                outcome="failed",
-                detail=res.detail,
-                data=extra,
-                error=res.detail or f"Driver install_app failed on {params['device_name']}",
-                error_type="FabricError",
+            return _install_artifact(
+                driver, params, work_dir=work_dir, open_store=artifact_store, link=link
             )
         if op == "run_step":
             if not allow_remote_exec or exec_root is None:
@@ -1780,127 +1646,18 @@ def execute_mesh_job(
                     f"step {requested_step.value!r} (supported steps: {supported or 'none'})",
                     hint="Route this step to a worker advertising the required step kind.",
                 )
-            resolved_root = exec_root.resolve(strict=True)
-            rel_cwd = validate_relative_exec_path(
-                params.get("cwd", "."), field_name="cwd", allow_dot=True
-            )
-            resolved_cwd = _resolve_contained_path(resolved_root, rel_cwd, must_exist=True)
-            if not resolved_cwd.is_dir():
-                raise FabricError(f"Step cwd {rel_cwd!r} is not a directory")
-            raw_out_art = params.get("output_artifact")
-            rel_out_art = (
-                validate_relative_exec_path(
-                    raw_out_art, field_name="output_artifact", allow_dot=False
-                )
-                if raw_out_art is not None
-                else None
-            )
-            if rel_out_art is not None:
-                _resolve_contained_path(resolved_root, rel_out_art, must_exist=False)
-
-            actual_rev = _verify_exec_root_git_rev(
-                resolved_root,
-                expected_rev=params.get("expected_source_rev"),
-                allow_dirty=bool(params.get("allow_dirty", False)),
-            )
-            resolved_argv = _resolve_allowlisted_tool(params["command"], exec_root=resolved_root)
-            step_env = _build_scrubbed_step_env(params.get("env", {}))
-            exec_timeout = validate_exec_timeout(
-                params.get("exec_timeout_seconds", DEFAULT_EXEC_TIMEOUT_SECONDS)
-            )
-            rc, stdout_text, stderr_text, out_trunc, err_trunc = _run_bounded_subprocess_group(
-                resolved_argv,
-                cwd=resolved_cwd,
-                env=step_env,
-                timeout_seconds=exec_timeout,
-            )
-            step_data: dict[str, Any] = {
-                "step_kind": params["step_kind"],
-                "exit_code": rc,
-                "stdout": stdout_text,
-                "stderr": stderr_text,
-                "stdout_truncated": out_trunc,
-                "stderr_truncated": err_trunc,
-            }
-            if actual_rev is not None:
-                step_data["source_rev"] = actual_rev
-            if rc != 0:
-                msg = f"Remote {params['step_kind']} step exited with code {rc}"
-                return MeshJobResult(
-                    ok=False,
-                    op=op,
-                    outcome="failed",
-                    detail=msg,
-                    data=step_data,
-                    error=msg,
-                    error_type="FabricError",
-                )
-            if rel_out_art is not None:
-                if params.get("expected_source_rev") is not None:
-                    # Pin the full pre-build HEAD even for abbreviated requests.
-                    # Generated outputs may themselves be untracked.
-                    try:
-                        _verify_exec_root_git_rev(
-                            resolved_root, expected_rev=actual_rev, allow_dirty=True
-                        )
-                    except FabricError as exc:
-                        return MeshJobResult(
-                            ok=False,
-                            op=op,
-                            outcome="failed",
-                            detail=exc.message,
-                            data=step_data,
-                            error=exc.message,
-                            error_type=type(exc).__name__,
-                        )
-                resolved_out = _resolve_contained_path(resolved_root, rel_out_art, must_exist=True)
-                store = (
-                    ArtifactStore(paths)
-                    if paths is not None
-                    else ArtifactStore(SimboxPaths(home=work_dir / "cas-home"))
-                )
-                stored = store.put(resolved_out, kind=params.get("output_kind"))
-                if (
-                    not defer_artifact_upload
-                    and origin is not None
-                    and key is not None
-                    and session_id is not None
-                    and lease_generation is not None
-                    and request.op_id is not None
-                ):
-                    upload_worker_artifact(
-                        origin,
-                        key,
-                        session_id=session_id,
-                        lease_generation=lease_generation,
-                        op_id=request.op_id,
-                        artifact_id=stored.artifact_id,
-                        store=store,
-                    )
-                step_data["artifact_id"] = stored.artifact_id
-                step_data["artifact_kind"] = stored.kind
-                step_data["artifact_name"] = stored.name
-            return MeshJobResult(
-                ok=True,
-                op=op,
-                outcome="completed",
-                detail=f"Completed remote {params['step_kind']} step (exit 0)",
-                data=step_data,
+            return _run_build_step(
+                params,
+                exec_root=exec_root,
+                open_store=artifact_store,
+                link=None if defer_artifact_upload else link,
             )
     except (MeshWorkerRejected, MeshLeaseSuperseded):
         raise
     except (SimboxError, OSError, ValueError) as exc:
-        msg = exc.message if isinstance(exc, SimboxError) else (str(exc) or type(exc).__name__)
-        return MeshJobResult(
-            ok=False,
-            op=op,
-            outcome="failed",
-            detail=msg,
-            error=msg,
-            error_type=type(exc).__name__,
-            data={"did_transition": False, "rollback_unauthorized": True}
-            if op == "boot_device" and isinstance(exc, BootPinUnsupported)
-            else {},
+        unpinned = op == "boot_device" and isinstance(exc, BootPinUnsupported)
+        return _failed_with(
+            op, exc, {"did_transition": False, "rollback_unauthorized": True} if unpinned else None
         )
     raise FabricError(f"Unsupported mesh operation {op!r}")
 
@@ -1925,14 +1682,16 @@ def _parse_exchange_error(raw: bytes) -> tuple[str | None, str | None, str | Non
         return None, None, None
     if not isinstance(parsed, Mapping):
         return None, None, None
-    err = parsed.get("error")
-    code = parsed.get("code")
-    hint = parsed.get("hint")
-    return (
-        sanitize_single_line(err, max_len=512) if isinstance(err, str) and err else None,
-        sanitize_single_line(code, max_len=64) if isinstance(code, str) and code else None,
-        sanitize_single_line(hint, max_len=512) if isinstance(hint, str) and hint else None,
-    )
+
+    def text(key: str, max_len: int) -> str | None:
+        value = parsed.get(key)
+        return (
+            sanitize_single_line(value, max_len=max_len)
+            if value and isinstance(value, str)
+            else None
+        )
+
+    return text("error", 512), text("code", 64), text("hint", 512)
 
 
 def mesh_exchange(
@@ -2012,31 +1771,53 @@ def mesh_exchange(
             if not isinstance(parsed, dict):
                 raise FabricError(f"Console returned non-object JSON for /mesh/{route}")
             return parsed
-    except (
-        MeshWorkerRejected,
-        MeshUploadRejected,
-        MeshLeaseSuperseded,
-        MeshOperationError,
-        FabricError,
-    ):
+    except FabricError:
         raise
-    except (
-        SimboxError,
-        OSError,
-        http.client.HTTPException,
-        TimeoutError,
-        UnicodeDecodeError,
-        ValueError,
-        RecursionError,
-    ) as exc:
+    except (SimboxError, OSError, http.client.HTTPException, ValueError, RecursionError) as exc:
         raise FabricError(f"Mesh {route} request to {canonical} failed: {exc}") from exc
     finally:
         conn.close()
 
 
+def _poll(origin: str, key: str, action: str, session_id: str, **fields: Any) -> dict[str, Any]:
+    payload = {
+        "protocol_version": MESH_PROTOCOL_VERSION,
+        "action": action,
+        "session_id": session_id,
+        **fields,
+    }
+    return mesh_exchange(origin, "poll", key, payload)
+
+
+class _Backoff:
+    """Waits between retries, doubling up to the cap; only ``stop`` ends a wait early."""
+
+    def __init__(self, stop: threading.Event, abort: threading.Event | None = None) -> None:
+        self._stop, self._abort = stop, abort
+        self.reset()
+
+    def reset(self) -> None:
+        self._delay = 1.0
+
+    def wait(self, problem: str) -> None:
+        logger.warning("%s. Retrying in %.0fs.", problem, self._delay)
+        if self._abort is None or not self._abort.is_set():
+            self._stop.wait(self._delay)
+        self._delay = min(self._delay * 2.0, _MAX_BACKOFF_SECONDS)
+
+
 def worker_credential_path(paths: SimboxPaths, node_id: str) -> Path:
     """Return the persisted ``0o600`` credential path for ``node_id``."""
     return paths.home / "mesh" / f"worker-{validate_fabric_slug(node_id, 'node_id')}.json"
+
+
+def _enrollment_fields(raw: Mapping[str, Any]) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    if raw.get("enrollment_id") is not None:
+        fields["enrollment_id"] = validate_enrollment_id(raw["enrollment_id"])
+    if raw.get("lease_generation") is not None:
+        fields["lease_generation"] = validate_lease_generation(raw["lease_generation"])
+    return fields
 
 
 def _validate_credential_record(raw: object) -> dict[str, Any]:
@@ -2054,21 +1835,15 @@ def _validate_credential_record(raw: object) -> dict[str, Any]:
         raise FabricError("Saved mesh worker 'labels' must be a JSON list")
     labels = _sanitize_worker_labels(raw_labels)
     legacy_forced = [label for label in labels if label.lower() not in {"gpu", "cpu-only"}]
-    record: dict[str, Any] = {
+    return {
         "origin": normalize_console_origin(raw.get("origin")),
         "node_id": validate_fabric_slug(raw.get("node_id"), "node_id"),
         "key": validate_worker_token(raw.get("key")),
         "backend": backend.value,
         "labels": list(labels),
         "forced_labels": list(_sanitize_worker_labels(raw.get("forced_labels", legacy_forced))),
+        **_enrollment_fields(raw),
     }
-    raw_enrollment = raw.get("enrollment_id")
-    if raw_enrollment is not None:
-        record["enrollment_id"] = validate_enrollment_id(raw_enrollment)
-    raw_gen = raw.get("lease_generation")
-    if raw_gen is not None:
-        record["lease_generation"] = validate_lease_generation(raw_gen)
-    return record
 
 
 def load_mesh_worker_credentials(
@@ -2158,51 +1933,25 @@ def _load_or_create_pair_attempt_id(
     state_path = _pair_attempt_state_path(paths, origin, code)
     code_sha256 = hashlib.sha256(code.encode("ascii")).hexdigest()
     if os.path.lexists(state_path):
-        return _read_pair_attempt_marker(state_path, origin=origin, code_sha256=code_sha256), (
-            state_path
-        )
+        marker_id = _read_pair_attempt_marker(state_path, origin=origin, code_sha256=code_sha256)
+        return marker_id, state_path
 
     attempt_id = secrets.token_hex(16)
-    payload_bytes = (
-        json.dumps(
-            {
-                "origin": origin,
-                "code_sha256": code_sha256,
-                "pair_attempt_id": attempt_id,
-            },
-            indent=2,
-            sort_keys=True,
-            allow_nan=False,
-        )
-        + "\n"
-    ).encode("utf-8")
     tmp_path = state_path.parent / f".pair-attempt-tmp-{secrets.token_hex(8)}.json"
     try:
         state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(state_path.parent, 0o700)
-        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(tmp_path, flags, 0o600)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                fd = -1
-                handle.write(payload_bytes)
-                handle.flush()
-                os.fsync(handle.fileno())
-        finally:
-            if fd != -1:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
+        marker = {"origin": origin, "code_sha256": code_sha256, "pair_attempt_id": attempt_id}
+        atomic_write_json(tmp_path, marker, mode=0o600)
         try:
             # Atomic exclusive link guarantees concurrent joins converge on one marker ID.
             os.link(tmp_path, state_path)
         except FileExistsError:
-            return (
-                _read_pair_attempt_marker(state_path, origin=origin, code_sha256=code_sha256),
-                state_path,
+            attempt_id = _read_pair_attempt_marker(
+                state_path, origin=origin, code_sha256=code_sha256
             )
-        _fsync_dir_strict(state_path.parent)
-    except FabricError:
-        raise
+        else:
+            _fsync_dir_strict(state_path.parent)
     except OSError as exc:
         raise FabricError(
             f"Failed to persist mesh pairing attempt marker {state_path}: {exc}",
@@ -2233,14 +1982,10 @@ def pair_mesh_worker(
     clean_features = (
         validate_mesh_features(mesh_features)
         if mesh_features is not None
-        else compute_worker_mesh_features(backend=manifest.backend)
+        else compute_worker_mesh_features()
     )
     explicit_id = validate_fabric_slug(node_id, "node_id") if node_id is not None else None
-    req_id = (
-        explicit_id
-        if explicit_id is not None
-        else validate_fabric_slug(manifest.node_id, "node_id")
-    )
+    req_id = explicit_id or validate_fabric_slug(manifest.node_id, "node_id")
     remote_manifest = normalize_remote_manifest(
         manifest.to_dict(), node_id=req_id, forced_labels=clean_labels
     )
@@ -2255,29 +2000,17 @@ def pair_mesh_worker(
     }
     if explicit_id is not None:
         pair_payload["node_id"] = explicit_id
-    resp: dict[str, Any] | None = None
-    last_exc: FabricError | None = None
     for attempt in range(3):
         try:
             resp = mesh_exchange(canonical, "pair", clean_code, pair_payload)
             break
-        except MeshWorkerRejected:
-            if attempt_state_path is not None:
+        except FabricError as exc:
+            if isinstance(exc, MeshWorkerRejected) and attempt_state_path is not None:
                 with contextlib.suppress(OSError):
                     attempt_state_path.unlink(missing_ok=True)
-            raise
-        except (MeshUploadRejected, MeshLeaseSuperseded):
-            raise
-        except MeshOperationError as exc:
-            if exc.http_status < 500:
+            # Only a console-side failure or a lost connection is worth another try.
+            if attempt == 2 or (isinstance(exc, MeshOperationError) and exc.http_status < 500):
                 raise
-            last_exc = exc
-        except FabricError as exc:
-            last_exc = exc
-        if attempt == 2 and last_exc is not None:
-            raise last_exc
-    if resp is None:
-        raise FabricError("Mesh pairing failed without a response")
     assigned_id = validate_fabric_slug(resp.get("node_id", req_id), "node_id")
     # The public labels include transient driver capabilities. Only explicit
     # worker and join-code labels should constrain probes in future sessions.
@@ -2291,13 +2024,8 @@ def pair_mesh_worker(
         "backend": driver.backend.value,
         "labels": list(_sanitize_worker_labels(resp.get("labels", clean_labels))),
         "forced_labels": list(stored_labels),
+        **_enrollment_fields(resp),
     }
-    raw_enrollment = resp.get("enrollment_id")
-    if raw_enrollment is not None:
-        record["enrollment_id"] = validate_enrollment_id(raw_enrollment)
-    raw_gen = resp.get("lease_generation")
-    if raw_gen is not None:
-        record["lease_generation"] = validate_lease_generation(raw_gen)
     cred_path = worker_credential_path(paths, assigned_id)
     try:
         cred_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2361,6 +2089,21 @@ def _is_permanent_upload_error(exc: MeshOperationError) -> bool:
     return exc.http_status in (400, 403, 404)
 
 
+def _kept_data(entry: _WorkerOpEntry) -> dict[str, Any]:
+    """The small facts about a finished job that survive when its full result cannot be sent."""
+    kept = {k: entry.data[k] for k in _COMPACT_LIFECYCLE_KEYS if k in entry.data}
+    for stream in ("stdout", "stderr"):
+        if isinstance(entry.data.get(stream), str) and entry.data[stream]:
+            kept[f"{stream}_truncated"] = True
+    return kept
+
+
+def _built_artifact(op: str, ok: bool | None, data: Mapping[str, Any]) -> str | None:
+    """The output artifact of a successful build step, which the console must receive first."""
+    artifact_id = data.get("artifact_id")
+    return artifact_id if op == "run_step" and ok and isinstance(artifact_id, str) else None
+
+
 def _compact_413_result(entry: _WorkerOpEntry) -> MeshJobResult:
     """Build a bounded completion after HTTP 413 without failing successful mutations.
 
@@ -2369,30 +2112,17 @@ def _compact_413_result(entry: _WorkerOpEntry) -> MeshJobResult:
     empty successes; mutation operations retain ``ok=True`` so completed side effects
     are never misrepresented as failed.
     """
-    preserved = {k: entry.data[k] for k in _COMPACT_LIFECYCLE_KEYS if k in entry.data}
-    if isinstance(entry.data.get("stdout"), str) and entry.data["stdout"]:
-        preserved["stdout_truncated"] = True
-    if isinstance(entry.data.get("stderr"), str) and entry.data["stderr"]:
-        preserved["stderr_truncated"] = True
-    if entry.op in _READ_ONLY_MESH_OPS and entry.result_ok is True:
-        msg = (
-            "Frame transfer rejected (HTTP 413). Check proxy upload limits."
-            if entry.op == "screenshot"
-            else (
-                f"Result transfer for {entry.op!r} rejected (HTTP 413). Check proxy upload limits."
-            )
-        )
-        return MeshJobResult(
-            ok=False,
-            op=entry.op,
-            outcome="failed",
-            detail=msg,
-            data=preserved,
-            error=msg,
+    kept = _kept_data(entry)
+    if entry.op in _READ_ONLY_MESH_OPS and entry.result_ok:
+        what = "Frame transfer" if entry.op == "screenshot" else f"Result transfer for {entry.op!r}"
+        return _failed(
+            entry.op,
+            f"{what} rejected (HTTP 413). Check proxy upload limits.",
             error_type="MeshUploadRejected",
+            data=kept,
         )
-    preserved["result_data_truncated"] = True
-    if entry.result_ok is True:
+    kept["result_data_truncated"] = True
+    if entry.result_ok:
         return MeshJobResult(
             ok=True,
             op=entry.op,
@@ -2401,21 +2131,16 @@ def _compact_413_result(entry: _WorkerOpEntry) -> MeshJobResult:
                 sanitize_single_line(entry.detail, max_len=256)
                 or f"Completed {entry.op} (result payload compacted after HTTP 413)."
             ),
-            data=preserved,
+            data=kept,
         )
     outcome = entry.outcome if entry.outcome in ("failed", "uncertain") else "failed"
-    err_msg = (
+    message = (
         sanitize_single_line(entry.error or entry.detail, max_len=256)
         or f"Operation {entry.op} ended with outcome {outcome!r} (compacted after HTTP 413)."
     )
-    return MeshJobResult(
-        ok=False,
-        op=entry.op,
+    return replace(
+        _failed(entry.op, message, error_type=entry.error_type or "FabricError", data=kept),
         outcome=outcome,
-        detail=err_msg,
-        data=preserved,
-        error=err_msg,
-        error_type=entry.error_type or "FabricError",
     )
 
 
@@ -2431,27 +2156,6 @@ def _validate_completion_ack(resp: Mapping[str, Any], entry: _WorkerOpEntry) -> 
         raise FabricError(
             f"Console returned invalid completion acknowledgement for op_id={entry.op_id!r}"
         )
-
-
-def _build_artifact_transfer_failed_result(
-    entry: _WorkerOpEntry, *, message: str, error_type: str
-) -> MeshJobResult:
-    """Build a compact failed completion reporting permanent CAS transfer failure."""
-    preserved = {k: entry.data[k] for k in _COMPACT_LIFECYCLE_KEYS if k in entry.data}
-    if isinstance(entry.data.get("stdout"), str) and entry.data["stdout"]:
-        preserved["stdout_truncated"] = True
-    if isinstance(entry.data.get("stderr"), str) and entry.data["stderr"]:
-        preserved["stderr_truncated"] = True
-    preserved["error_domain"] = "artifact_transfer"
-    return MeshJobResult(
-        ok=False,
-        op=entry.op,
-        outcome="failed",
-        detail=message,
-        data=preserved,
-        error=message,
-        error_type=error_type,
-    )
 
 
 def _deliver_completion(
@@ -2479,23 +2183,36 @@ def _deliver_completion(
     ``raise_on_superseded=False``), or ``False`` if ``stop_event`` interrupted delivery or
     delivery was permanently abandoned.
     """
-    hb_abort = threading.Event()
+    abort = threading.Event()
 
-    def _deliver_loop() -> bool:
+    def superseded(exc: MeshLeaseSuperseded) -> bool:
+        # A newer lease generation owns this worker now; stop retrying for the old one.
+        journal.mark_acked(entry.op_id)
+        if raise_on_superseded:
+            raise exc
+        return True
+
+    def abandon(problem: str) -> bool:
+        """Stop sending, but keep the result in the journal so polling can resume."""
+        logger.error(
+            "%s; marking delivery abandoned in local journal and resuming lease polling.", problem
+        )
+        journal.mark_delivery_abandoned(entry.op_id)
+        return False
+
+    def deliver() -> bool:
         nonlocal entry
-        delay = 1.0
-        reupload_confirmed = False
-        pending_is_repair = False
-        transfer_failure_result: MeshJobResult | None = None
-        while not stop_event.is_set() and not hb_abort.is_set():
-            raw_aid = entry.data.get("artifact_id")
-            if (
-                transfer_failure_result is None
-                and entry.artifact_upload_pending
-                and entry.op == "run_step"
-                and entry.result_ok is True
-                and isinstance(raw_aid, str)
-            ):
+        backoff = _Backoff(stop_event, abort)
+        repairing = repaired = False
+        upload_failure: MeshJobResult | None = None
+
+        def upload_failed(message: str, error_type: str) -> MeshJobResult:
+            data = _kept_data(entry) | {"error_domain": "artifact_transfer"}
+            return _failed(entry.op, message, error_type=error_type, data=data)
+
+        while not stop_event.is_set() and not abort.is_set():
+            built = _built_artifact(entry.op, entry.result_ok, entry.data)
+            if upload_failure is None and entry.artifact_upload_pending and built is not None:
                 store = ArtifactStore(journal.paths)
                 try:
                     upload_worker_artifact(
@@ -2504,117 +2221,67 @@ def _deliver_completion(
                         session_id=entry.session_id,
                         lease_generation=entry.lease_generation,
                         op_id=entry.op_id,
-                        artifact_id=raw_aid,
+                        artifact_id=built,
                         store=store,
                     )
                 except MeshWorkerRejected:
                     raise
-                except MeshLeaseSuperseded:
-                    journal.mark_acked(entry.op_id)
-                    if raise_on_superseded:
-                        raise
-                    return True
-                except ArtifactUnavailable:
+                except MeshLeaseSuperseded as exc:
+                    return superseded(exc)
+                except ArtifactUnavailable as exc:
                     if once:
                         raise
-                    logger.exception("Cached artifact for %s is unavailable", entry.op_id)
-                    journal.mark_delivery_abandoned(entry.op_id)
-                    return False
+                    return abandon(f"Cached artifact for {entry.op_id} is unavailable ({exc})")
                 except ArtifactTransferLimit as exc:
-                    # A local format limit cannot be repaired
-                    # by retrying the same upload. Deliver a terminal receipt instead.
-                    transfer_failure_result = _build_artifact_transfer_failed_result(
-                        entry, message=exc.message, error_type=type(exc).__name__
-                    )
+                    # Retrying cannot make the artifact fit; report the build as failed instead.
+                    upload_failure = upload_failed(exc.message, type(exc).__name__)
                 except MeshUploadRejected as exc:
                     logger.error(
                         "CAS artifact upload for %s rejected with HTTP 413; keeping completed "
                         "build %s in local journal and reporting artifact_transfer failure.",
                         entry.op_id,
-                        raw_aid[:12],
+                        built[:12],
                     )
-                    transfer_failure_result = _build_artifact_transfer_failed_result(
-                        entry,
-                        message=(
-                            f"Build succeeded locally (artifact {raw_aid[:12]} cached on worker) "
-                            f"but CAS artifact upload was rejected (HTTP 413): {exc}. "
-                            "Check proxy upload limits."
-                        ),
-                        error_type="MeshUploadRejected",
+                    upload_failure = upload_failed(
+                        f"Build succeeded locally (artifact {built[:12]} cached on worker) "
+                        f"but CAS artifact upload was rejected (HTTP 413): {exc}. "
+                        "Check proxy upload limits.",
+                        "MeshUploadRejected",
                     )
-                except MeshOperationError as exc:
-                    if _is_permanent_upload_error(exc):
-                        if once:
-                            raise
-                        logger.error(
-                            "CAS artifact upload for %s permanently rejected (%s: %s); marking "
-                            "delivery abandoned in local journal and resuming lease polling.",
-                            entry.op_id,
-                            exc.code,
-                            exc,
-                        )
-                        journal.mark_delivery_abandoned(entry.op_id)
-                        return False
-                    if once:
-                        raise
-                    logger.warning(
-                        "CAS artifact upload failed transiently for %s (%s). Retrying in %.0fs.",
-                        entry.op_id,
-                        exc,
-                        delay,
-                    )
-                    if hb_abort.is_set():
-                        break
-                    stop_event.wait(delay)
-                    delay = min(delay * 2.0, _MAX_BACKOFF_SECONDS)
-                    continue
                 except (FabricError, OSError) as exc:
                     if once:
                         raise
-                    logger.warning(
-                        "CAS artifact upload failed transiently for %s (%s). Retrying in %.0fs.",
-                        entry.op_id,
-                        exc,
-                        delay,
+                    if isinstance(exc, MeshOperationError) and _is_permanent_upload_error(exc):
+                        return abandon(
+                            f"CAS artifact upload for {entry.op_id} permanently rejected "
+                            f"({exc.code}: {exc})"
+                        )
+                    backoff.wait(
+                        f"CAS artifact upload failed transiently for {entry.op_id} ({exc})"
                     )
-                    if hb_abort.is_set():
-                        break
-                    stop_event.wait(delay)
-                    delay = min(delay * 2.0, _MAX_BACKOFF_SECONDS)
                     continue
                 else:
                     journal.mark_artifact_uploaded(entry.op_id)
-                    if pending_is_repair:
-                        reupload_confirmed = True
-                        pending_is_repair = False
-                    delay = 1.0
+                    repaired = repaired or repairing
+                    backoff.reset()
 
-            if hb_abort.is_set() or stop_event.is_set():
+            if abort.is_set() or stop_event.is_set():
                 break
 
-            result = (
-                transfer_failure_result
-                if transfer_failure_result is not None
-                else journal.build_completion_result(entry)
-            )
+            result = upload_failure or journal.build_completion_result(entry)
             payload = _build_complete_payload(entry, result)
             try:
                 resp = mesh_exchange(origin, "poll", key, payload)
                 _validate_completion_ack(resp, entry)
             except MeshWorkerRejected:
                 raise
-            except MeshLeaseSuperseded:
-                # Superseded by a newer lease generation; stop retrying this old lease.
-                journal.mark_acked(entry.op_id)
-                if raise_on_superseded:
-                    raise
-                return True
+            except MeshLeaseSuperseded as exc:
+                return superseded(exc)
             except MeshUploadRejected:
-                if transfer_failure_result is None and not entry.compacted:
-                    compact = _compact_413_result(entry)
+                if upload_failure is None and not entry.compacted:
                     entry = journal.record_finished(
                         entry.op_id,
-                        result=compact,
+                        result=_compact_413_result(entry),
                         exec_ms=entry.exec_ms,
                         compacted=True,
                         artifact_upload_pending=entry.artifact_upload_pending,
@@ -2622,97 +2289,58 @@ def _deliver_completion(
                     continue
                 if once:
                     raise
-                # Proxy persistently rejects even the compacted completion with HTTP 413:
-                # record a terminal delivery-abandoned state while preserving the result in the
-                # local journal for deduplication/recovery so startup and lease polling can resume.
-                logger.error(
-                    "Mesh completion for %s persistently rejected with HTTP 413 even after "
-                    "compaction; preserving outcome in local journal and resuming lease polling.",
-                    entry.op_id,
+                return abandon(
+                    f"Mesh completion for {entry.op_id} persistently rejected with HTTP 413 even "
+                    "after compaction"
                 )
-                journal.mark_delivery_abandoned(entry.op_id)
-                return False
-            except MeshOperationError as exc:
-                # If the broker evicted the prior op record and created a fresh one with no
-                # committed uploaded_artifact_id, schedule a CAS artifact upload through the
-                # same transient-retry upload path above before retrying completion.
+            except FabricError as exc:
+                refusal = (
+                    exc.code
+                    if isinstance(exc, MeshOperationError) and exc.http_status == 400
+                    else None
+                )
                 if (
-                    transfer_failure_result is None
-                    and not reupload_confirmed
-                    and exc.http_status == 400
-                    and exc.code == "invalid_completion"
-                    and entry.op == "run_step"
-                    and entry.result_ok is True
-                    and isinstance(raw_aid, str)
+                    refusal == "invalid_completion"
+                    and upload_failure is None
+                    and not repaired
+                    and built is not None
                 ):
-                    pending_is_repair = True
+                    # The console may have evicted this job and lost its artifact with it, so
+                    # upload once more before trying the completion again.
+                    repairing = True
                     journal.mark_artifact_upload_pending(entry.op_id)
                     continue
-                if exc.http_status == 400 and exc.code in _PERMANENT_COMPLETION_ERROR_CODES:
-                    if once:
-                        raise
-                    logger.error(
-                        "Mesh completion for %s permanently rejected (%s: %s); marking delivery "
-                        "abandoned in local journal and resuming lease polling.",
-                        entry.op_id,
-                        exc.code,
-                        exc,
+                if once:
+                    raise
+                if refusal in _PERMANENT_COMPLETION_ERROR_CODES:
+                    return abandon(
+                        f"Mesh completion for {entry.op_id} permanently rejected ({refusal}: {exc})"
                     )
-                    journal.mark_delivery_abandoned(entry.op_id)
-                    return False
-                if once:
-                    raise
-                logger.warning(
-                    "Mesh completion ack failed for %s (%s). Retrying in %.0fs.",
-                    entry.op_id,
-                    exc,
-                    delay,
-                )
-                if hb_abort.is_set():
-                    break
-                stop_event.wait(delay)
-                delay = min(delay * 2.0, _MAX_BACKOFF_SECONDS)
-                continue
-            except FabricError as exc:
-                if once:
-                    raise
-                logger.warning(
-                    "Mesh completion ack failed for %s (%s). Retrying in %.0fs.",
-                    entry.op_id,
-                    exc,
-                    delay,
-                )
-                if hb_abort.is_set():
-                    break
-                stop_event.wait(delay)
-                delay = min(delay * 2.0, _MAX_BACKOFF_SECONDS)
+                backoff.wait(f"Mesh completion ack failed for {entry.op_id} ({exc})")
                 continue
 
             journal.mark_acked(entry.op_id)
             return True
         return False
 
-    delivered, hb_exc = _run_with_heartbeat(
+    delivered, lease_lost = _run_with_heartbeat(
         origin=origin,
         key=key,
         session_id=entry.session_id,
         lease_generation=entry.lease_generation,
         stop_event=stop_event,
         interval=heartbeat_interval,
-        on_fatal=lambda _exc: hb_abort.set(),
-        fn=_deliver_loop,
+        abort=abort,
+        fn=deliver,
     )
-    if isinstance(hb_exc, MeshWorkerRejected):
-        raise hb_exc
-    if isinstance(hb_exc, MeshLeaseSuperseded):
-        journal.mark_acked(entry.op_id)
-        if raise_on_superseded:
-            raise hb_exc
-        return True
-    return bool(delivered)
+    if isinstance(lease_lost, MeshLeaseSuperseded):
+        return superseded(lease_lost)
+    if lease_lost is not None:
+        raise lease_lost
+    return delivered
 
 
-def _run_with_heartbeat(
+def _run_with_heartbeat[T](
     *,
     origin: str,
     key: str,
@@ -2720,32 +2348,21 @@ def _run_with_heartbeat(
     lease_generation: int,
     stop_event: threading.Event,
     interval: float,
-    fn: Any,
-    on_fatal: Any = None,
-) -> tuple[Any, Exception | None]:
-    """Run ``fn()`` while emitting periodic ``action='heartbeat'`` keepalives."""
+    fn: Callable[[], T],
+    abort: threading.Event | None = None,
+) -> tuple[T, MeshOperationError | None]:
+    """Run ``fn()`` while sending heartbeats; also return the error that lost the lease, if any."""
     done = threading.Event()
-    fatal_exc: list[Exception] = []
+    lease_lost: list[MeshOperationError] = []
 
     def _beat() -> None:
         while not done.wait(interval) and not stop_event.is_set():
             try:
-                mesh_exchange(
-                    origin,
-                    "poll",
-                    key,
-                    {
-                        "protocol_version": MESH_PROTOCOL_VERSION,
-                        "action": "heartbeat",
-                        "session_id": session_id,
-                        "lease_generation": lease_generation,
-                    },
-                )
+                _poll(origin, key, "heartbeat", session_id, lease_generation=lease_generation)
             except (MeshWorkerRejected, MeshLeaseSuperseded) as exc:
-                fatal_exc.append(exc)
-                if on_fatal is not None:
-                    with contextlib.suppress(Exception):
-                        on_fatal(exc)
+                lease_lost.append(exc)
+                if abort is not None:
+                    abort.set()
                 return
             except FabricError:
                 # Transient network blip during execution: keep waiting for completion ack.
@@ -2758,7 +2375,7 @@ def _run_with_heartbeat(
     finally:
         done.set()
         hb_thread.join(timeout=2.0)
-    return res, (fatal_exc[0] if fatal_exc else None)
+    return res, (lease_lost[0] if lease_lost else None)
 
 
 def _execute_leased_with_journal(
@@ -2782,7 +2399,7 @@ def _execute_leased_with_journal(
     allow_remote_exec: bool = False,
     exec_root: Path | None = None,
     supported_steps: Sequence[StepKind] | None = None,
-) -> tuple[_WorkerOpEntry | None, Exception | None]:
+) -> tuple[_WorkerOpEntry | None, MeshOperationError | None]:
     if not isinstance(raw_job, Mapping):
         logger.warning("Ignoring malformed non-object leased mesh job")
         return None, None
@@ -2792,95 +2409,57 @@ def _execute_leased_with_journal(
         logger.warning("Ignoring malformed leased mesh job: %s", exc)
         return None, None
 
+    op = job_request.op
+    lease: dict[str, Any] = {
+        "op_id": op_id,
+        "job_id": job_id,
+        "op": op,
+        "request_digest": request_digest,
+        "session_id": session_id,
+        "lease_generation": lease_generation,
+    }
+    problem = None
     if job_request.node_id != node_id:
-        entry = journal.record_running(
-            op_id=op_id,
-            job_id=job_id,
-            op=job_request.op,
-            request_digest=request_digest,
-            session_id=session_id,
-            lease_generation=lease_generation,
-        )
-        mismatch = MeshJobResult(
-            ok=False,
-            op=job_request.op,
-            outcome="failed",
-            error=f"Leased job node_id {job_request.node_id!r} != worker {node_id!r}",
-            error_type="FabricError",
-        )
-        return journal.record_finished(entry.op_id, result=mismatch, exec_ms=0.0), None
-
-    if job_request.request_digest != request_digest:
-        entry = journal.record_running(
-            op_id=op_id,
-            job_id=job_id,
-            op=job_request.op,
-            request_digest=request_digest,
-            session_id=session_id,
-            lease_generation=lease_generation,
-        )
-        bad_digest = MeshJobResult(
-            ok=False,
-            op=job_request.op,
-            outcome="failed",
-            error="Leased job request_digest does not match canonical request payload",
-            error_type="FabricError",
-        )
-        return journal.record_finished(entry.op_id, result=bad_digest, exec_ms=0.0), None
+        problem = f"Leased job node_id {job_request.node_id!r} != worker {node_id!r}"
+    elif job_request.request_digest != request_digest:
+        problem = "Leased job request_digest does not match canonical request payload"
+    if problem is not None:
+        journal.record_running(**lease)
+        refused = MeshJobResult(ok=False, op=op, error=problem, error_type="FabricError")
+        return journal.record_finished(op_id, result=refused, exec_ms=0.0), None
 
     # Deduplication against durable worker op journal: NEVER re-run a known op_id.
     prior = journal.get(op_id)
     if prior is not None:
         if prior.request_digest != request_digest:
-            conflict_res = MeshJobResult(
-                ok=False,
-                op=job_request.op,
+            conflict = _WorkerOpEntry(
+                **lease,
+                state="failed",
+                acked=False,
+                seq=prior.seq,
+                exec_ms=0.0,
+                result_ok=False,
                 outcome="failed",
                 error=f"Worker journal op_id {op_id!r} digest mismatch; refusing re-execution",
                 error_type="MeshOperationError",
             )
-            return (
-                _WorkerOpEntry(
-                    op_id=op_id,
-                    job_id=job_id,
-                    op=job_request.op,
-                    request_digest=request_digest,
-                    session_id=session_id,
-                    lease_generation=lease_generation,
-                    state="failed",
-                    acked=False,
-                    seq=prior.seq,
-                    exec_ms=0.0,
-                    result_ok=False,
-                    outcome="failed",
-                    detail=conflict_res.detail,
-                    error=conflict_res.error,
-                    error_type=conflict_res.error_type,
-                ),
-                None,
-            )
+            return conflict, None
+        prior.job_id = job_id
+        prior.session_id = session_id
+        prior.lease_generation = lease_generation
         if prior.state in ("completed", "failed"):
-            # Replay exact stored result under the current job_id/session without calling driver!
-            # For completed builds with an output artifact, require CAS upload confirmation in
-            # _deliver_completion before sending action='complete' so broker eviction or transient
-            # upload errors never lose the completed build.
-            prior_aid = prior.data.get("artifact_id")
-            needs_upload = (
-                prior.op == "run_step" and prior.result_ok is True and isinstance(prior_aid, str)
-            )
-            prior.job_id = job_id
-            prior.session_id = session_id
-            prior.lease_generation = lease_generation
+            # Replay the stored result without calling the driver. A build's artifact is sent
+            # again first, since the console may have forgotten it.
             prior.acked = False
             prior.delivery_abandoned = False
-            if needs_upload:
+            if _built_artifact(prior.op, prior.result_ok, prior.data) is not None:
                 prior.artifact_upload_pending = True
             journal._save()
             return prior, None
         # Prior state is "running" or "uncertain": never re-execute or stop device!
         uncertain = MeshJobResult(
             ok=False,
-            op=job_request.op,
+            op=op,
             outcome="uncertain",
             detail=(
                 "Operation was previously interrupted on this worker; outcome is uncertain. "
@@ -2889,24 +2468,13 @@ def _execute_leased_with_journal(
             error="Operation outcome is uncertain after prior worker interruption.",
             error_type="MeshOperationError",
         )
-        prior.job_id = job_id
-        prior.session_id = session_id
-        prior.lease_generation = lease_generation
         return journal.record_finished(op_id, result=uncertain, exec_ms=prior.exec_ms), None
 
     # Persist "running" intent BEFORE invoking driver.
-    journal.record_running(
-        op_id=op_id,
-        job_id=job_id,
-        op=job_request.op,
-        request_digest=request_digest,
-        session_id=session_id,
-        lease_generation=lease_generation,
-    )
+    journal.record_running(**lease)
 
-    effective_paths = paths if paths is not None else journal.paths
     started = time.monotonic()
-    result, hb_exc = _run_with_heartbeat(
+    result, lease_lost = _run_with_heartbeat(
         origin=origin,
         key=key,
         session_id=session_id,
@@ -2919,7 +2487,7 @@ def _execute_leased_with_journal(
             work_dir=work_dir,
             node_id=node_id,
             labels=labels,
-            paths=effective_paths,
+            paths=paths if paths is not None else journal.paths,
             origin=origin,
             key=key,
             session_id=session_id,
@@ -2930,16 +2498,13 @@ def _execute_leased_with_journal(
             supported_steps=supported_steps,
         ),
     )
-    exec_ms = sanitize_optional_timing_ms((time.monotonic() - started) * 1000.0)
-    raw_aid = result.data.get("artifact_id")
-    needs_upload = job_request.op == "run_step" and result.ok is True and isinstance(raw_aid, str)
-    finished_entry = journal.record_finished(
+    finished = journal.record_finished(
         op_id,
         result=result,
-        exec_ms=exec_ms,
-        artifact_upload_pending=needs_upload,
+        exec_ms=(time.monotonic() - started) * 1000.0,
+        artifact_upload_pending=_built_artifact(op, result.ok, result.data) is not None,
     )
-    return finished_entry, hb_exc
+    return finished, lease_lost
 
 
 def _read_saved_credential_generation(
@@ -2952,8 +2517,7 @@ def _read_saved_credential_generation(
         return None
     if not secrets.compare_digest(cred["key"], key):
         return None
-    gen = cred.get("lease_generation")
-    return gen if isinstance(gen, int) and not isinstance(gen, bool) else None
+    return cred.get("lease_generation")
 
 
 def _recover_completions(
@@ -2979,6 +2543,30 @@ def _recover_completions(
             heartbeat_interval=heartbeat_interval,
             raise_on_superseded=False,
         )
+
+
+def _leased_ids(message: Mapping[str, Any], lease_generation: int) -> dict[str, str] | None:
+    """The validated identifiers of a leased job, or ``None`` if there is no job to run."""
+    if message.get("job_id") is None or message.get("job") is None:
+        return None
+    try:
+        ids = {
+            "job_id": validate_job_id(message["job_id"]),
+            "op_id": validate_op_id(message.get("op_id")),
+        }
+        leased_gen = validate_lease_generation(message.get("lease_generation"))
+        ids["request_digest"] = validate_request_digest(message.get("request_digest"))
+    except FabricError as exc:
+        logger.warning("Ignoring malformed leased mesh job envelope: %s", exc)
+        return None
+    if leased_gen != lease_generation:
+        logger.warning(
+            "Ignoring leased job with mismatched lease_generation %s != %s",
+            leased_gen,
+            lease_generation,
+        )
+        return None
+    return ids
 
 
 def serve_mesh_worker(
@@ -3012,7 +2600,7 @@ def serve_mesh_worker(
     resolved_exec_root: Path | None = None
     if exec_root is not None:
         raw_root = Path(exec_root)
-        if not raw_root.exists() or not raw_root.is_dir():
+        if not raw_root.is_dir():
             raise FabricError(f"exec_root does not exist or is not a directory: {raw_root}")
         resolved_exec_root = raw_root.resolve(strict=True)
     if allow_remote_exec and resolved_exec_root is None:
@@ -3020,7 +2608,6 @@ def serve_mesh_worker(
     advertised_features = compute_worker_mesh_features(
         allow_remote_exec=allow_remote_exec,
         exec_root=resolved_exec_root,
-        backend=driver.backend,
     )
     explicit_session = validate_session_id(session_id) if session_id is not None else None
     refresh_interval = validate_mesh_timeout(
@@ -3064,9 +2651,7 @@ def serve_mesh_worker(
         # broker commits a takeover but before saving the new generation, restart reuses the
         # exact same session_id and recovers idempotently instead of getting stuck on stale_lease!
         clean_session = (
-            explicit_session
-            if explicit_session is not None
-            else (journal.pending_session_id or f"s-{secrets.token_hex(12)}")
+            explicit_session or journal.pending_session_id or f"s-{secrets.token_hex(12)}"
         )
         journal.record_pending_session(clean_session)
         target_expected_gen: int | None = (
@@ -3078,46 +2663,38 @@ def serve_mesh_worker(
             target_expected_gen = _read_saved_credential_generation(
                 paths, origin=canonical, node_id=clean_id, key=clean_key
             )
-        delay = 1.0
+        establish_fields: dict[str, Any] = {
+            "manifest": manifest.to_dict(),
+            "mesh_features": list(advertised_features),
+        }
+        if target_expected_gen is not None:
+            establish_fields["expected_generation"] = target_expected_gen
+        backoff = _Backoff(active_stop)
         lease_generation: int | None = None
         while not active_stop.is_set() and lease_generation is None:
-            est_payload: dict[str, Any] = {
-                "protocol_version": MESH_PROTOCOL_VERSION,
-                "action": "establish",
-                "session_id": clean_session,
-                "manifest": manifest.to_dict(),
-                "mesh_features": list(advertised_features),
-            }
-            if target_expected_gen is not None:
-                est_payload["expected_generation"] = target_expected_gen
             try:
-                est_resp = mesh_exchange(
-                    canonical,
-                    "poll",
-                    clean_key,
-                    est_payload,
+                established = _poll(
+                    canonical, clean_key, "establish", clean_session, **establish_fields
                 )
             except (MeshWorkerRejected, MeshLeaseSuperseded):
                 raise
             except FabricError as exc:
                 if once:
                     raise
-                logger.warning("Mesh session establish failed (%s). Retrying in %.0fs.", exc, delay)
-                active_stop.wait(delay)
-                delay = min(delay * 2.0, _MAX_BACKOFF_SECONDS)
+                backoff.wait(f"Mesh session establish failed ({exc})")
                 continue
 
-            lease_generation = validate_lease_generation(est_resp.get("lease_generation"))
-            est_enrollment = est_resp.get("enrollment_id")
-            if isinstance(est_enrollment, str):
-                journal.bind_enrollment(est_enrollment)
+            lease_generation = validate_lease_generation(established.get("lease_generation"))
+            enrolled = established.get("enrollment_id")
+            if isinstance(enrolled, str):
+                journal.bind_enrollment(enrolled)
             journal.record_established(lease_generation)
 
         if lease_generation is None or active_stop.is_set():
             return
 
         last_probe = time.monotonic()
-        delay = 1.0
+        backoff.reset()
 
         # Step 3: Main lease -> execute -> separate completion ack loop.
         while not active_stop.is_set():
@@ -3132,101 +2709,62 @@ def serve_mesh_worker(
                 last_probe = time.monotonic()
 
             try:
-                message = mesh_exchange(
+                message = _poll(
                     canonical,
-                    "poll",
                     clean_key,
-                    {
-                        "protocol_version": MESH_PROTOCOL_VERSION,
-                        "action": "lease",
-                        "session_id": clean_session,
-                        "lease_generation": lease_generation,
-                        "manifest": manifest.to_dict(),
-                    },
+                    "lease",
+                    clean_session,
+                    lease_generation=lease_generation,
+                    manifest=manifest.to_dict(),
                 )
             except (MeshWorkerRejected, MeshLeaseSuperseded):
                 raise
             except FabricError as exc:
                 if once:
                     raise
-                logger.warning("Mesh console unavailable (%s). Retrying in %.0fs.", exc, delay)
-                active_stop.wait(delay)
-                delay = min(delay * 2.0, _MAX_BACKOFF_SECONDS)
+                backoff.wait(f"Mesh console unavailable ({exc})")
                 continue
 
-            delay = 1.0
-            raw_job_id = message.get("job_id")
-            raw_job = message.get("job")
-            if raw_job_id is None or raw_job is None:
-                if once:
-                    return
-                continue
-
-            try:
-                job_id = validate_job_id(raw_job_id)
-                op_id = validate_op_id(message.get("op_id"))
-                leased_gen = validate_lease_generation(message.get("lease_generation"))
-                req_digest = validate_request_digest(message.get("request_digest"))
-            except FabricError as exc:
-                logger.warning("Ignoring malformed leased mesh job envelope: %s", exc)
-                if once:
-                    return
-                continue
-
-            if leased_gen != lease_generation:
-                logger.warning(
-                    "Ignoring leased job with mismatched lease_generation %s != %s",
-                    leased_gen,
-                    lease_generation,
+            backoff.reset()
+            finished: _WorkerOpEntry | None = None
+            ids = _leased_ids(message, lease_generation)
+            if ids is not None:
+                finished, lease_lost = _execute_leased_with_journal(
+                    journal,
+                    driver,
+                    origin=canonical,
+                    key=clean_key,
+                    session_id=clean_session,
+                    lease_generation=lease_generation,
+                    **ids,
+                    raw_job=message["job"],
+                    work_dir=work_dir,
+                    node_id=clean_id,
+                    labels=clean_labels,
+                    stop_event=active_stop,
+                    heartbeat_interval=exec_hb_interval,
+                    paths=paths,
+                    allow_remote_exec=allow_remote_exec,
+                    exec_root=resolved_exec_root,
+                    supported_steps=manifest.supported_steps,
                 )
-                if once:
-                    return
-                continue
-
-            finished_entry, hb_exc = _execute_leased_with_journal(
-                journal,
-                driver,
-                origin=canonical,
-                key=clean_key,
-                session_id=clean_session,
-                lease_generation=lease_generation,
-                op_id=op_id,
-                job_id=job_id,
-                request_digest=req_digest,
-                raw_job=raw_job,
-                work_dir=work_dir,
-                node_id=clean_id,
-                labels=clean_labels,
-                stop_event=active_stop,
-                heartbeat_interval=exec_hb_interval,
-                paths=paths,
-                allow_remote_exec=allow_remote_exec,
-                exec_root=resolved_exec_root,
-                supported_steps=manifest.supported_steps,
-            )
-            if finished_entry is None:
-                if once:
-                    return
-                continue
-
-            if isinstance(hb_exc, MeshWorkerRejected):
-                raise hb_exc
-            if isinstance(hb_exc, MeshLeaseSuperseded):
-                journal.mark_acked(finished_entry.op_id)
-                raise hb_exc
-
-            _deliver_completion(
-                journal,
-                finished_entry,
-                origin=canonical,
-                key=clean_key,
-                stop_event=active_stop,
-                once=once,
-                heartbeat_interval=exec_hb_interval,
-                raise_on_superseded=True,
-            )
+            if finished is not None:
+                if isinstance(lease_lost, MeshLeaseSuperseded):
+                    journal.mark_acked(finished.op_id)
+                if lease_lost is not None:
+                    raise lease_lost
+                _deliver_completion(
+                    journal,
+                    finished,
+                    origin=canonical,
+                    key=clean_key,
+                    stop_event=active_stop,
+                    once=once,
+                    heartbeat_interval=exec_hb_interval,
+                    raise_on_superseded=True,
+                )
             if once:
-                # Never poll for a second lease in --once mode after completing one job.
+                # Never poll for a second lease in --once mode.
                 return
     finally:
         journal.close()
@@ -3301,7 +2839,6 @@ def run_mesh_worker(
         advertised_features = compute_worker_mesh_features(
             allow_remote_exec=config.allow_remote_exec,
             exec_root=config.exec_root,
-            backend=driver.backend,
         )
         record = pair_mesh_worker(
             paths,
@@ -3346,7 +2883,6 @@ def run_mesh_worker(
             compute_worker_mesh_features(
                 allow_remote_exec=config.allow_remote_exec,
                 exec_root=config.exec_root,
-                backend=driver.backend,
             )
         ),
         "resumed": config.resume,

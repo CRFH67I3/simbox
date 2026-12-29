@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from simbox.core.validate import (
     has_control_chars,
@@ -90,6 +91,16 @@ class FreezeRecordRefs:
                     f"Duplicate tracked_freeze_record_owners entry for {owner_base!r}"
                 )
             seen_owner_bases.add(owner_base)
+
+    def slot_fields(self) -> dict[str, Any]:
+        """Return these references under the names a schema-v1 slot stores them as."""
+        return {
+            "freeze_record_name": self.name,
+            "freeze_record_basename": self.basename,
+            "tracked_freeze_record_basenames": self.tracked_basenames,
+            "tracked_freeze_record_owners": self.tracked_owners,
+            "tracked_freeze_records_overflow": self.overflow,
+        }
 
     def scoped(self, expected: frozenset[str]) -> FreezeRecordRefs:
         """Keep unknown owners. Without an identity all evidence remains relevant."""
@@ -221,22 +232,6 @@ def merge_tracked_freeze_basenames(
             seen.add(valid)
             ordered.append(valid)
     return tuple(ordered), overflowed
-
-
-def filter_tracked_basenames_for_uuids(
-    prior_tracked: Iterable[str],
-    prior_owners: Mapping[str, str],
-    allowed_uuids: frozenset[str],
-) -> tuple[str, ...]:
-    """Return prior tracked basenames relevant to ``allowed_uuids`` (unscoped or matching owner)."""
-    if not prior_owners:
-        return tuple(prior_tracked)
-    filtered: list[str] = []
-    for base in prior_tracked:
-        owner = prior_owners.get(base)
-        if owner is None or owner in allowed_uuids:
-            filtered.append(base)
-    return tuple(filtered)
 
 
 def filter_tracked_owners(

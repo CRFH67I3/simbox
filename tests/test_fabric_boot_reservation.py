@@ -139,9 +139,11 @@ def test_ensure_identity_is_bound_before_start(
         )
         assert error
     elif consumer == "topology":
-        targets: list[tuple[str, str, BackendKind, str]] = []
+        run = topology._ApplyRun(
+            spec=Mock(spec=SimboxProjectSpec, project_name="test"), paths=paths
+        )
         ok = topology._execute_apply_boot_step(
-            clean_spec=Mock(spec=SimboxProjectSpec, project_name="test"),
+            run,
             dev=DeviceSpec(name="phone", platform="ios", preset="iphone-17-pro"),
             act=topology.TopologyAction(
                 device_name="phone",
@@ -151,20 +153,10 @@ def test_ensure_identity_is_bound_before_start(
                 reason="test",
             ),
             driver=driver,
-            route=None,
-            other_owners_by_name={},
-            other_owners_by_id={},
-            prior_owned_devices={},
-            active_devices_state={},
-            resolved_device_ids={},
-            executed_routes_by_device={},
-            rollback_targets=targets,
-            results=[],
-            errors=[],
         )
         assert not ok
         if replacement:
-            assert targets == []
+            assert run.rollback_targets == {}
     else:
         run = verify._run_verify_on_node(
             driver,
@@ -383,7 +375,7 @@ def test_mesh_reservation_is_part_of_the_boot_request_digest() -> None:
     )
 
 
-@pytest.mark.parametrize("backend", [BackendKind.LINUX_X86SIM, BackendKind.MAC_TART_VM])
+@pytest.mark.parametrize("backend", [BackendKind.LINUX_X86SIM, BackendKind.LINUX_KVM_VM])
 @pytest.mark.parametrize("pins", [{"expected_uuid": A}, {"expected_device_path": "/worker/phone"}])
 def test_mesh_worker_never_discards_a_boot_constraint(
     tmp_path: Path, backend: BackendKind, pins: dict[str, str]

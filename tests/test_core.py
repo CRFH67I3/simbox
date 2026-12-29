@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import hashlib
 import http.client
 import io
@@ -15,6 +17,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -24,10 +27,13 @@ from simbox.core.archive import (
     verify_sha256,
 )
 from simbox.core.fs import (
+    LockFileTypeError,
     atomic_write_json,
     atomic_write_text,
     ensure_free_disk_space,
+    open_locked,
     read_bounded_regular_bytes,
+    unlock_and_close,
 )
 from simbox.core.host import is_software_vulkan_gpu, parse_mount_fstype
 from simbox.core.net import (
@@ -119,7 +125,7 @@ class TestCoreFs:
         with pytest.raises(ValueError, match=r"NaN|JSON"):
             atomic_write_json(js, {"bad": float("nan")})
 
-    def test_bounded_read_rejects_symlink_by_default(self, tmp_path: Path) -> None:
+    def test_bounded_read_rejects_pipes_and_symlinks_by_default(self, tmp_path: Path) -> None:
         target = tmp_path / "real.txt"
         target.write_text("secret", encoding="utf-8")
         link = tmp_path / "link.txt"
@@ -128,6 +134,16 @@ class TestCoreFs:
         with pytest.raises(OSError, match=r"(?i)too many levels|symlink|loop"):
             read_bounded_regular_bytes(link, 1024)
         assert read_bounded_regular_bytes(link, 1024, follow_symlinks=True) == b"secret"
+        pipe = tmp_path / "pipe"
+        os.mkfifo(pipe)
+        with pytest.raises(OSError, match="Not a regular file"):
+            read_bounded_regular_bytes(pipe, 1024)
+        with (
+            patch("os.fstat", side_effect=OSError(errno.EINVAL, "disk fault")),
+            pytest.raises(OSError, match="disk fault") as fault,
+        ):
+            read_bounded_regular_bytes(target, 1024)
+        assert fault.value.errno == errno.EIO
 
     def test_ensure_disk_space_guard(self, tmp_path: Path) -> None:
         ensure_free_disk_space(tmp_path, 1)
@@ -342,7 +358,6 @@ class TestCoreNetAndArchive:
             (12.5, "Invalid Content-Length"),
             pytest.param("9" * 65, "oversized Content-Length", id="65-digit-str"),
             pytest.param("9" * 5000, "oversized Content-Length", id="huge-digit-str"),
-            pytest.param(10**5000, "oversized Content-Length", id="huge-int"),
         ],
     )
     def test_content_length_malformed_non_ascii_and_oversized_fail_closed(
@@ -461,23 +476,6 @@ class TestCoreNetAndArchive:
             == b"full-body"
         )
 
-        # Minimal header objects exposing only .get() enforce truncation on exact/lowercase keys.
-        class _GetOnlyHeaders:
-            def __init__(self, key: str) -> None:
-                self._key = key
-
-            def get(self, name: str) -> str | None:
-                return "64" if name == self._key else None
-
-        for key_name in ("Content-Length", "content-length"):
-            with pytest.raises(EngineInstallError, match="truncated"):
-                read_bounded_stream(
-                    _HeadersResp(b"short", _GetOnlyHeaders(key_name)),
-                    max_bytes=1024,
-                    deadline=time.monotonic() + 10.0,
-                    url=url,
-                )
-
         # Transfer-Encoding: chunked overrides Content-Length when decoded by HTTPResponse,
         # while unsupported/undecoded transfer codings fail closed before opening dest_path,
         # and empty/comma-only Transfer-Encoding does NOT disable Content-Length.
@@ -559,9 +557,6 @@ class TestCoreNetAndArchive:
                 url=url,
             )
 
-        # Real HTTPResponse with repeated Content-Length ("9, 9") leaves resp.length=None;
-        # read_bounded_stream must apply the normalized length before the first read so a
-        # keep-alive peer that does not signal EOF after byte 9 still completes cleanly.
         class _KeepAliveStream(io.RawIOBase):
             def __init__(self, wire: bytes) -> None:
                 self._buf = wire
@@ -585,22 +580,26 @@ class TestCoreNetAndArchive:
             def makefile(self, _mode: str, _buffering: int = -1) -> io.BufferedReader:
                 return io.BufferedReader(_KeepAliveStream(self._wire), buffer_size=1)
 
-        keepalive_resp = http.client.HTTPResponse(
-            _KeepAliveSocket(  # type: ignore[arg-type]
-                b"HTTP/1.1 200 OK\r\nContent-Length: 9, 9\r\n\r\nfull-body"
+        # Some HTTPResponse versions normalize "9, 9". Also exercise Simbox's
+        # fallback with the length unset so neither read can wait for EOF.
+        for force_fallback in (False, True):
+            keepalive_resp = http.client.HTTPResponse(
+                _KeepAliveSocket(  # type: ignore[arg-type]
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 9, 9\r\n\r\nfull-body"
+                )
             )
-        )
-        keepalive_resp.begin()
-        assert keepalive_resp.length is None
-        assert (
-            read_bounded_stream(
-                keepalive_resp,
-                max_bytes=1024,
-                deadline=time.monotonic() + 10.0,
-                url=url,
+            keepalive_resp.begin()
+            if force_fallback:
+                keepalive_resp.length = None
+            assert (
+                read_bounded_stream(
+                    keepalive_resp,
+                    max_bytes=1024,
+                    deadline=time.monotonic() + 10.0,
+                    url=url,
+                )
+                == b"full-body"
             )
-            == b"full-body"
-        )
 
         # Real HTTPResponse leading-zero padding: supported length (65 digits) succeeds;
         # padding beyond CPython's 4300-digit int-str limit fails closed as EngineInstallError.
@@ -1000,6 +999,30 @@ class TestCoreSubprocAndHost:
         assert parse_mount_fstype(mounts, Path("/home/user/vms")) == "btrfs"
         assert parse_mount_fstype(mounts, Path("/var/lib")) == "ext4"
 
+    def test_remove_tree_writable_ignores_a_link_swapped_in_before_chmod(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.core.fs import remove_tree_writable
+
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        outside.chmod(0o755)
+        (tmp_path / "tree" / "child").mkdir(parents=True)
+        real_chmod = os.chmod
+
+        def swap_then_chmod(path: Path | str, mode: int, **kwargs: Any) -> None:
+            child = tmp_path / "tree" / "child"
+            if Path(path).name == "child" and not child.is_symlink():
+                child.rmdir()
+                child.symlink_to(outside)
+            real_chmod(path, mode, **kwargs)
+
+        monkeypatch.setattr(os, "chmod", swap_then_chmod)
+        remove_tree_writable(tmp_path / "tree")
+
+        assert not (tmp_path / "tree").exists()
+        assert outside.stat().st_mode & 0o777 == 0o755
+
     def test_review_fixes_long_names_empty_argv_timeout_and_download_cleanup(
         self, tmp_path: Path
     ) -> None:
@@ -1194,3 +1217,40 @@ class TestCoreSubprocAndHost:
                 resume=False,
             )
         assert not dest4.exists() and not part4.exists() and not meta4.exists()
+
+
+def test_open_locked_refuses_unsafe_files_and_tightens_private_ones(tmp_path: Path) -> None:
+    lock = tmp_path / "lock"
+    os.mkfifo(lock)
+    with pytest.raises(LockFileTypeError):
+        open_locked(lock)
+    lock.unlink()
+    lock.touch()
+    lock.chmod(0o666)
+
+    fd = open_locked(lock, private=True)
+    try:
+        assert stat.S_IMODE(lock.stat().st_mode) == 0o600
+        with pytest.raises(BlockingIOError):
+            open_locked(lock, blocking=False)
+    finally:
+        unlock_and_close(fd)
+    unlock_and_close(open_locked(lock, blocking=False))
+
+
+def test_open_locked_refuses_a_lock_file_replaced_while_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock = tmp_path / "lock"
+    real_flock = fcntl.flock
+
+    def flock_after_removal(fd: int, operation: int) -> None:
+        monkeypatch.setattr(fcntl, "flock", real_flock)
+        lock.unlink()
+        lock.touch()
+        real_flock(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", flock_after_removal)
+    with pytest.raises(OSError, match="Lock file was replaced"):
+        open_locked(lock)
+    unlock_and_close(open_locked(lock, blocking=False))

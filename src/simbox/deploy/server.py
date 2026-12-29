@@ -24,11 +24,12 @@ import stat
 import threading
 import time
 import urllib.parse
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from simbox import get_version
-from simbox.core.fs import fsync_dir
+from simbox.core.fs import fsync_dir, unlock_and_close
 from simbox.core.validate import has_control_chars, strict_json_loads
 from simbox.deploy.mesh import MeshBroker
 from simbox.deploy.models import (
@@ -45,7 +46,6 @@ from simbox.deploy.onboarding import (
     cleanup_abandoned_staging_dirs,
     create_locked_stage_dir,
     ensure_runtime_dirs,
-    release_stage_lock,
 )
 from simbox.deploy.relay import MAX_FRAME, Relay, ValidatedFrame, targetable
 from simbox.deploy.ui import CONSOLE_HTML
@@ -177,6 +177,19 @@ _STRIP_UPSTREAM_RESP_HEADERS = _HOP_BY_HOP_HEADERS | frozenset(
         "access-control-allow-headers",
         "access-control-expose-headers",
         "access-control-max-age",
+    }
+)
+_MESH_NEEDS_AUTH = "Enable console authentication to use the multi-node mesh"
+_MESH_REPAIR_HINT = "Repair or inspect SIMBOX_HOME/mesh before using mesh endpoints."
+_JOB_ACTIONS = frozenset(
+    {
+        "install-engine",
+        "fetch-runtime",
+        "setup-xcode-url",
+        "setup-dev",
+        "boot-device",
+        "freeze-device",
+        "thaw-device",
     }
 )
 _CSP_HEADER = (
@@ -622,15 +635,13 @@ def _get_all_headers(headers: Any, name: str) -> list[str]:
     return []
 
 
+def _header_tokens(values: list[str]) -> set[str]:
+    return {token.strip().lower() for raw in values for token in raw.split(",")} - {""}
+
+
 def _connection_nominated_headers(headers: Any) -> set[str]:
     """Extract RFC 9110 §7.6.1 header names nominated in ``Connection`` header(s)."""
-    nominated: set[str] = set()
-    for raw in _get_all_headers(headers, "Connection"):
-        for token in raw.split(","):
-            cleaned = token.strip().lower()
-            if cleaned:
-                nominated.add(cleaned)
-    return nominated
+    return _header_tokens(_get_all_headers(headers, "Connection"))
 
 
 def _parse_proxy_upstream_content_length(resp: http.client.HTTPResponse) -> int | None:
@@ -731,6 +742,151 @@ def _rewrite_upstream_location(location: str, upstream_port: int) -> str | None:
     return None
 
 
+def _text_field(body: dict[str, Any], key: str) -> str | None:
+    value = body.get(key)
+    if value is not None and not isinstance(value, str):
+        raise HostCheckError(f"'{key}' must be a string")
+    return value
+
+
+def _required_text_field(body: dict[str, Any], key: str) -> str:
+    value = body.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise HostCheckError(f"Missing required '{key}' string")
+    return value.strip()
+
+
+def _fabric_error_fields(exc: FabricError) -> dict[str, Any]:
+    fields: dict[str, Any] = {"hint": exc.hint, "type": type(exc).__name__}
+    if isinstance(exc, MeshOperationError):
+        fields["code"] = exc.code
+        if exc.op_id is not None:
+            fields["op_id"] = exc.op_id
+        if exc.outcome is not None:
+            fields["outcome"] = exc.outcome
+    return fields
+
+
+def _open_private(path: str, flags: int) -> int:
+    return os.open(path, flags | os.O_NOFOLLOW, 0o600)
+
+
+class _BadHandshake(Exception):
+    """The simulator did not answer a WebSocket upgrade correctly."""
+
+
+def _limit_handshake(sock: socket.socket, deadline: float) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Upstream WebSocket handshake exceeded deadline")
+    sock.settimeout(remaining)
+
+
+def _read_ws_handshake(sock: socket.socket, deadline: float) -> tuple[bytes, bytes]:
+    """Read the simulator's upgrade answer; return its header block and any bytes after it."""
+    limit = _WS_MAX_HANDSHAKE_BYTES + 4
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        _limit_handshake(sock, deadline)
+        if len(buf) >= limit:
+            raise _BadHandshake("Upstream WebSocket header too large")
+        chunk = sock.recv(min(4096, limit - len(buf)))
+        if not chunk:
+            raise _BadHandshake("Upstream closed during WebSocket handshake")
+        buf += chunk
+    head, _, leftover = buf.partition(b"\r\n\r\n")
+    return head, leftover
+
+
+def _checked_ws_answer(head: bytes, ws_key: str) -> bytes:
+    """Validate the simulator's RFC 6455 answer and return the header block safe to pass on."""
+    status_line, *lines = head.decode("iso-8859-1").split("\r\n")
+    status_parts = status_line.split(" ", 2)
+    if status_parts[:2] != ["HTTP/1.1", "101"] or not _is_printable_ascii(
+        status_line, allow_space=True
+    ):
+        shown = "".join(ch if " " <= ch <= "~" else "?" for ch in status_line[:80])
+        raise _BadHandshake(f"Upstream rejected WebSocket upgrade ({shown})")
+
+    values: dict[str, list[str]] = {}
+    passed_on = [status_line]
+    for line in lines:
+        raw_name, colon, raw_value = line.partition(":")
+        if not colon or not _is_printable_ascii(line, allow_space=True):
+            raise _BadHandshake("Malformed upstream WebSocket header")
+        name = raw_name.strip().lower()
+        if not _HEADER_NAME_RE.match(name):
+            raise _BadHandshake("Malformed upstream WebSocket header name")
+        if name in _WS_FORBIDDEN_RESP_HEADERS:
+            raise _BadHandshake("Upstream returned forbidden framing header on 101 response")
+        values.setdefault(name, []).append(raw_value.strip())
+        if name in _WS_ALLOWLIST_RESP_HEADERS:
+            passed_on.append(f"{raw_name.strip()}: {raw_value.strip()}")
+
+    digest = hashlib.sha1((ws_key + _WS_GUID).encode("ascii"), usedforsecurity=False).digest()
+    accept = values.get("sec-websocket-accept", [])
+    if (
+        "websocket" not in _header_tokens(values.get("upgrade", []))
+        or "upgrade" not in _header_tokens(values.get("connection", []))
+        or len(accept) != 1
+        or not hmac.compare_digest(accept[0], base64.b64encode(digest).decode("ascii"))
+    ):
+        raise _BadHandshake("Upstream returned invalid RFC 6455 handshake response")
+    return ("\r\n".join(passed_on) + "\r\n\r\n").encode("ascii")
+
+
+class _TunnelFlow:
+    """One direction of a WebSocket tunnel: bytes read from ``source``, held for ``target``."""
+
+    def __init__(self, source: socket.socket, target: socket.socket, held: bytes = b"") -> None:
+        self._source, self._target = source, target
+        self.pending = bytearray(held)
+        self.waiting_since = time.monotonic() if held else None
+        self._ended = False
+        self.closed = False
+
+    def can_read(self) -> bool:
+        return not self._ended and len(self.pending) < _WS_MAX_BUFFER_BYTES
+
+    def pass_on_end(self) -> None:
+        """Half-close the target once the source has ended and every held byte is sent."""
+        if self._ended and not self.pending and not self.closed:
+            with contextlib.suppress(OSError):
+                self._target.shutdown(socket.SHUT_WR)
+            self.closed = True
+
+    def read(self) -> bool:
+        try:
+            chunk = self._source.recv(_PROXY_STREAM_CHUNK_BYTES)
+        except BlockingIOError:
+            return False
+        except OSError:
+            chunk = b""
+        if not chunk:
+            self._ended = True
+            return False
+        self.pending += chunk
+        if self.waiting_since is None:
+            self.waiting_since = time.monotonic()
+        return True
+
+    def write(self) -> bool:
+        """Send held bytes; a broken target raises ``OSError``, which ends the tunnel."""
+        try:
+            sent = self._target.send(self.pending)
+        except BlockingIOError:
+            return False
+        del self.pending[:sent]
+        self.waiting_since = time.monotonic() if self.pending else None
+        return sent > 0
+
+
+class _Lease(TypedDict):
+    session_id: str
+    lease_generation: int
+    op_id: str
+
+
 class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = _HANDLER_SOCKET_TIMEOUT
@@ -800,6 +956,11 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
         morsel = jar.get(_SESSION_COOKIE_NAME)
         return morsel.value if morsel is not None else None
 
+    def _reject_framing(self, status: int, error: str) -> bool:
+        self._body_consumed = False
+        self._refuse(status, error)
+        return False
+
     def _validate_request_framing(self) -> bool:
         """Strictly validate RFC 9112 framing headers across ALL header occurrences."""
         self._declared_body_len = 0
@@ -807,49 +968,30 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
 
         if self.request_version == "HTTP/0.9":
             self.request_version = "HTTP/1.0"
-            self._body_consumed = False
-            self._send_json(505, {"ok": False, "error": "HTTP/0.9 is not supported"})
-            return False
+            return self._reject_framing(505, "HTTP/0.9 is not supported")
 
         if not self.server.auth.enabled and is_loopback_host(str(self.server.server_address[0])):
             hosts = _get_all_headers(self.headers, "Host")
             if len(hosts) != 1 or not is_loopback_authority(hosts[0]):
-                self._body_consumed = False
-                self._send_json(403, {"ok": False, "error": "Loopback Host header required"})
-                return False
+                return self._reject_framing(403, "Loopback Host header required")
 
         if _get_all_headers(self.headers, "Transfer-Encoding"):
-            self._body_consumed = False
-            self._send_json(400, {"ok": False, "error": "Transfer-Encoding is not supported"})
-            return False
+            return self._reject_framing(400, "Transfer-Encoding is not supported")
 
         cl_headers = _get_all_headers(self.headers, "Content-Length")
         if cl_headers:
-            tokens: list[str] = []
-            for raw in cl_headers:
-                tokens.extend(part.strip(" \t") for part in raw.split(","))
+            tokens = [part.strip(" \t") for raw in cl_headers for part in raw.split(",")]
             if len(tokens) != 1:
-                self._body_consumed = False
-                self._send_json(
-                    400,
-                    {"ok": False, "error": "Duplicate or comma-separated Content-Length rejected"},
+                return self._reject_framing(
+                    400, "Duplicate or comma-separated Content-Length rejected"
                 )
-                return False
             token = tokens[0]
             if not token or not token.isascii() or not token.isdigit() or len(token) > 16:
-                self._body_consumed = False
-                self._send_json(400, {"ok": False, "error": "Invalid Content-Length header"})
-                return False
-            declared = int(token)
-            self._declared_body_len = declared
-            self._body_consumed = declared == 0
-
-            if self.command in {"GET", "HEAD"} and declared > 0:
-                self._send_json(
-                    400,
-                    {"ok": False, "error": f"{self.command} requests must not include a body"},
-                )
-                return False
+                return self._reject_framing(400, "Invalid Content-Length header")
+            self._declared_body_len = int(token)
+            self._body_consumed = self._declared_body_len == 0
+            if self.command in {"GET", "HEAD"} and self._declared_body_len > 0:
+                return self._reject_framing(400, f"{self.command} requests must not include a body")
         return True
 
     def _is_same_origin_request(self, *, allow_sec_fetch_none: bool = False) -> bool:
@@ -902,82 +1044,73 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
         require_same_origin: bool = False,
     ) -> bool:
         """Verify Bearer token (rate-limited) or HttpOnly session cookie (+ CSRF/CSWSH checks)."""
-        if not self.server.auth.enabled:
+        auth = self.server.auth
+        if not auth.enabled:
+            from_browser = (
+                self.headers.get("Origin") is not None
+                or self.headers.get("Sec-Fetch-Site") is not None
+            )
             if (
                 (require_same_origin or require_csrf_header)
-                and (
-                    self.headers.get("Origin") is not None
-                    or self.headers.get("Sec-Fetch-Site") is not None
-                )
+                and from_browser
                 and not self._is_same_origin_request(allow_sec_fetch_none=True)
             ):
-                self._send_json(
-                    403,
-                    {"ok": False, "error": "Cross-origin request rejected"},
-                )
+                self._refuse(403, "Cross-origin request rejected")
                 return False
             return True
 
         auth_header = self.headers.get("Authorization", "")
         if auth_header.startswith("Bearer "):
             client_key = self._client_key()
-            if self.server.auth.is_rate_limited(client_key):
-                self._send_json(
-                    429,
-                    {"ok": False, "error": "Too many failed authentication attempts"},
-                    extra_headers=[("Retry-After", str(int(_LOGIN_WINDOW_SECONDS)))],
-                )
+            if auth.is_rate_limited(client_key):
+                self._refuse_rate_limited("Too many failed authentication attempts")
                 return False
-            candidate = auth_header[len("Bearer ") :].strip()
-            if self.server.auth.verify_token(candidate):
+            if auth.verify_token(auth_header.removeprefix("Bearer ").strip()):
                 return True
-            self.server.auth.record_failure(client_key)
-            self._send_json(401, {"ok": False, "error": "Invalid bearer token"})
-            return False
-
-        sid = self._extract_session_cookie()
-        if self.server.auth.validate_session(sid):
-            if require_csrf_header and self.headers.get("X-Simbox-Request") != "1":
-                self._send_json(
-                    403,
-                    {
-                        "ok": False,
-                        "error": "Missing X-Simbox-Request header on authenticated request",
-                    },
-                )
-                return False
-            if require_same_origin and not self._is_same_origin_request():
-                self._send_json(
-                    403,
-                    {
-                        "ok": False,
-                        "error": "Cross-origin request rejected",
-                    },
-                )
-                return False
+            auth.record_failure(client_key)
+            self._refuse(401, "Invalid bearer token")
+        elif not auth.validate_session(self._extract_session_cookie()):
+            self._refuse(
+                401,
+                "Authentication required",
+                hint="Send Authorization: Bearer <token> or sign in via /.",
+            )
+        elif require_csrf_header and self.headers.get("X-Simbox-Request") != "1":
+            self._refuse(403, "Missing X-Simbox-Request header on authenticated request")
+        elif require_same_origin and not self._is_same_origin_request():
+            self._refuse(403, "Cross-origin request rejected")
+        else:
             return True
-
-        self._send_json(
-            401,
-            {
-                "ok": False,
-                "error": "Authentication required",
-                "hint": "Send Authorization: Bearer <token> or sign in via /.",
-            },
-        )
         return False
 
-    def _send_security_headers(self, *, is_html: bool = False, is_api: bool = False) -> None:
+    def _respond(
+        self,
+        status: int,
+        headers: list[tuple[str, str]],
+        body: bytes | None = None,
+        *,
+        reason: str | None = None,
+        close_delimited: bool = False,
+        is_api: bool = False,
+        extra_headers: list[tuple[str, str]] | None = None,
+    ) -> None:
+        self.send_response(status, reason)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header("Referrer-Policy", "no-referrer")
         if is_api:
             self.send_header("Cache-Control", "no-store")
-        if is_html:
-            self.send_header("Content-Security-Policy", _CSP_HEADER)
-
-    def _must_close_connection(self) -> bool:
-        return not getattr(self, "_body_consumed", True)
+        for name, value in headers:
+            self.send_header(name, value)
+        if body is not None:
+            self.send_header("Content-Length", str(len(body)))
+        if not getattr(self, "_body_consumed", True) or close_delimited:
+            self.send_header("Connection", "close")
+        for name, value in extra_headers or ():
+            self.send_header(name, value)
+        self.end_headers()
+        if body and self.command != "HEAD":
+            self.wfile.write(body)
 
     def _send_json(
         self,
@@ -987,48 +1120,30 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
         extra_headers: list[tuple[str, str]] | None = None,
     ) -> None:
         body = json.dumps(payload, allow_nan=False).encode("utf-8")
-        must_close = self._must_close_connection()
-        if must_close:
-            self.close_connection = True
-        self.send_response(status)
-        self._send_security_headers(is_api=True)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        if must_close:
-            self.send_header("Connection", "close")
-        if extra_headers:
-            for k, v in extra_headers:
-                self.send_header(k, v)
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
+        headers = [("Content-Type", "application/json; charset=utf-8")]
+        self._respond(status, headers, body, extra_headers=extra_headers, is_api=True)
 
-    def _send_html(self, status: int, html: str) -> None:
-        body = html.encode("utf-8")
-        must_close = self._must_close_connection()
-        if must_close:
+    def _refuse(self, status: int, error: str, *, close: bool = False, **fields: Any) -> None:
+        if close:
             self.close_connection = True
-        self.send_response(status)
-        self._send_security_headers(is_html=True)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        if must_close:
-            self.send_header("Connection", "close")
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
+        self._send_json(status, {"ok": False, "error": error, **fields})
 
-    def _send_redirect(self, status: int, location: str) -> None:
-        must_close = self._must_close_connection()
-        if must_close:
-            self.close_connection = True
-        self.send_response(status)
-        self._send_security_headers()
-        self.send_header("Location", location)
-        self.send_header("Content-Length", "0")
-        if must_close:
-            self.send_header("Connection", "close")
-        self.end_headers()
+    def _refuse_rate_limited(self, error: str) -> None:
+        self._send_json(
+            429,
+            {"ok": False, "error": error},
+            extra_headers=[("Retry-After", str(int(_LOGIN_WINDOW_SECONDS)))],
+        )
+
+    def _refuse_worker(self, error: str) -> None:
+        """Refuse a worker's credential, unless the console is only restarting."""
+        if self.server._shutdown_signaled:
+            self._refuse(503, "Restarting")
+        else:
+            self._refuse(401, error, close=True)
+
+    def _stopping(self) -> bool:
+        return self.server._shutdown_signaled or self.server.manager.stop_event.is_set()
 
     def _read_exact_body(self, *, max_bytes: int, required: bool = False) -> bytes:
         length = getattr(self, "_declared_body_len", 0)
@@ -1082,122 +1197,80 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                     "platform": caps.platform_hint,
                 },
             )
-            return
-
-        if path in {"/", "/index.html"}:
-            self._send_html(200, CONSOLE_HTML)
-            return
-
-        if path == "/api/worker/status":
+        elif path in {"/", "/index.html"}:
+            headers = [
+                ("Content-Security-Policy", _CSP_HEADER),
+                ("Content-Type", "text/html; charset=utf-8"),
+            ]
+            self._respond(200, headers, CONSOLE_HTML.encode("utf-8"))
+        elif path == "/api/worker/status":
             if self._check_auth():
                 relay = self.server.relay
                 self._send_json(200, {"enabled": bool(relay), **(relay.status() if relay else {})})
-            return
-
-        if path == "/api/worker/frame":
+        elif path == "/api/worker/frame":
             self._handle_worker_frame(parsed.query)
-            return
-
-        if path == "/api/mesh/nodes":
-            if not self._check_auth():
-                return
-            mesh = self.server.mesh
-            if mesh is None:
-                if self.server.mesh_init_error is not None:
-                    self._send_json(
-                        503,
-                        {
-                            "ok": False,
-                            "enabled": False,
-                            "code": "mesh_unavailable",
-                            "error": f"Mesh broker unavailable: {self.server.mesh_init_error}",
-                        },
-                    )
+        elif path == "/api/mesh/nodes":
+            if self._check_auth():
+                self._handle_mesh_nodes()
+        elif path.startswith("/api/mesh/artifacts/"):
+            self._handle_operator_cas(path, upload=False)
+        elif path.startswith("/mesh/artifacts/"):
+            self._handle_worker_cas(path, upload=False)
+        elif path == "/api/status":
+            if self._check_auth():
+                self._send_json(200, self.server.manager.snapshot_state())
+        elif path == "/sim":
+            if self._check_auth():
+                if has_control_chars(parsed.query):
+                    self._refuse(400, "Invalid query string")
                 else:
-                    self._send_json(200, {"ok": True, "enabled": False, "nodes": []})
-            else:
-                self._send_json(200, {"ok": True, "enabled": True, "nodes": mesh.list_nodes()})
-            return
+                    location = "/sim/" + (f"?{parsed.query}" if parsed.query else "")
+                    self._respond(308, [("Location", location)], b"")
+        elif not self._serve_simulator(parsed):
+            self._refuse(404, "Not found")
 
-        if path.startswith("/api/mesh/artifacts/"):
-            self._handle_operator_cas_get(path)
-            return
+    def _handle_mesh_nodes(self) -> None:
+        if self.server.mesh is not None:
+            nodes = self.server.mesh.list_nodes()
+            self._send_json(200, {"ok": True, "enabled": True, "nodes": nodes})
+        elif self.server.mesh_init_error is not None:
+            self._refuse(
+                503,
+                f"Mesh broker unavailable: {self.server.mesh_init_error}",
+                enabled=False,
+                code="mesh_unavailable",
+            )
+        else:
+            self._send_json(200, {"ok": True, "enabled": False, "nodes": []})
 
-        if path.startswith("/mesh/artifacts/"):
-            self._handle_worker_cas_get(path)
-            return
-
-        if path == "/api/status":
-            if not self._check_auth():
-                return
-            self._send_json(200, self.server.manager.snapshot_state())
-            return
-
-        if path == "/sim":
-            if not self._check_auth():
-                return
-            if has_control_chars(parsed.query):
-                self._send_json(400, {"ok": False, "error": "Invalid query string"})
-                return
-            loc = f"/sim/?{parsed.query}" if parsed.query else "/sim/"
-            self._send_redirect(308, loc)
-            return
-
-        if path.startswith("/sim/"):
-            if self._is_websocket_upgrade():
-                if not self._check_auth(require_same_origin=True):
-                    return
-                self._proxy_websocket(parsed, strip_sim_prefix=True)
-                return
-            if not self._check_auth():
-                return
-            self._proxy_to_upstream(parsed, strip_sim_prefix=True)
-            return
-
-        if _is_upstream_root_path(path):
-            if self._is_websocket_upgrade():
-                if not self._check_auth(require_same_origin=True):
-                    return
-                self._proxy_websocket(parsed, strip_sim_prefix=False)
-                return
-            if not self._check_auth():
-                return
-            self._proxy_to_upstream(parsed, strip_sim_prefix=False)
-            return
-
-        self._send_json(404, {"ok": False, "error": "Not found"})
+    def _serve_simulator(self, parsed: urllib.parse.SplitResult) -> bool:
+        """Proxy a simulator path to the local stream server; return False for other paths."""
+        path = parsed.path
+        if path != "/sim" and not path.startswith("/sim/") and not _is_upstream_root_path(path):
+            return False
+        upgrade = self._is_websocket_upgrade()
+        reads_only = self.command in {"GET", "HEAD"} and not upgrade
+        if self._check_auth(require_same_origin=not reads_only):
+            proxy = self._proxy_websocket if upgrade else self._proxy_to_upstream
+            proxy(parsed)
+        return True
 
     def _handle_upstream_mutation(self) -> None:
-        if not self._validate_request_framing():
-            return
-        parsed = urllib.parse.urlsplit(self.path)
-        path = parsed.path
-        if path == "/sim" or path.startswith("/sim/"):
-            if not self._check_auth(require_same_origin=True):
-                return
-            self._proxy_to_upstream(parsed, strip_sim_prefix=True)
-            return
-        if _is_upstream_root_path(path):
-            if not self._check_auth(require_same_origin=True):
-                return
-            self._proxy_to_upstream(parsed, strip_sim_prefix=False)
-            return
-        self._send_json(404, {"ok": False, "error": "Not found"})
+        if self._validate_request_framing() and not self._serve_simulator(
+            urllib.parse.urlsplit(self.path)
+        ):
+            self._refuse(404, "Not found")
 
     def do_PUT(self) -> None:
-        parsed = urllib.parse.urlsplit(self.path)
-        path = parsed.path
+        path = urllib.parse.urlsplit(self.path).path
         if path.startswith("/api/mesh/artifacts/"):
-            if not self._validate_request_framing():
-                return
-            self._handle_operator_cas_put(path)
-            return
-        if path.startswith("/mesh/artifacts/"):
-            if not self._validate_request_framing():
-                return
-            self._handle_worker_cas_put(path)
-            return
-        self._handle_upstream_mutation()
+            if self._validate_request_framing():
+                self._handle_operator_cas(path, upload=True)
+        elif path.startswith("/mesh/artifacts/"):
+            if self._validate_request_framing():
+                self._handle_worker_cas(path, upload=True)
+        else:
+            self._handle_upstream_mutation()
 
     def do_DELETE(self) -> None:
         self._handle_upstream_mutation()
@@ -1213,252 +1286,131 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
 
         if path in {"/worker/pair", "/worker/poll"}:
             self._worker_exchange(path)
-            return
-
-        if path in {"/mesh/pair", "/mesh/poll"}:
+        elif path in {"/mesh/pair", "/mesh/poll"}:
             self._mesh_worker_exchange(path)
-            return
-
-        if path == "/api/auth/login":
+        elif path == "/api/auth/login":
             self._handle_login()
-            return
+        elif path == "/api/auth/logout":
+            self._handle_logout()
+        elif not self._serve_simulator(parsed) and self._check_auth(
+            require_csrf_header=True, require_same_origin=True
+        ):
+            self._handle_operator_post(path)
 
-        if path == "/api/auth/logout":
-            if self._extract_session_cookie() and self.headers.get("X-Simbox-Request") != "1":
-                self._send_json(
-                    403,
-                    {"ok": False, "error": "Missing X-Simbox-Request header on logout"},
-                )
-                return
-            with contextlib.suppress(SimboxError):
-                self._read_json_body()
-            sid = self._extract_session_cookie()
-            self.server.auth.revoke_session(sid)
-            cookie = f"{_SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
-            if self._is_https_request():
-                cookie += "; Secure"
-            self._send_json(200, {"ok": True}, extra_headers=[("Set-Cookie", cookie)])
-            return
-
-        if path == "/sim" or path.startswith("/sim/"):
-            if not self._check_auth(require_same_origin=True):
-                return
-            self._proxy_to_upstream(parsed, strip_sim_prefix=True)
-            return
-
-        if _is_upstream_root_path(path):
-            if not self._check_auth(require_same_origin=True):
-                return
-            self._proxy_to_upstream(parsed, strip_sim_prefix=False)
-            return
-
-        if not self._check_auth(require_csrf_header=True, require_same_origin=True):
-            return
-
+    def _handle_operator_post(self, path: str) -> None:
+        action = path.removeprefix("/api/actions/")
         try:
             if path in {"/api/worker/code", "/api/worker/revoke", "/api/worker/action"}:
-                relay = self.server.relay
-                if relay is None:
-                    raise HostCheckError("Enable console authentication to use workers")
-                data = self._read_json_body()
-                if path == "/api/worker/code":
-                    self._send_json(200, {"code": relay.issue()})
-                elif path == "/api/worker/revoke":
-                    relay.revoke()
-                    self._send_json(200, {"ok": True})
-                else:
-                    self._send_json(200, relay.submit(data))
-                return
-            if path in {"/api/mesh/join-code", "/api/mesh/revoke", "/api/mesh/jobs"}:
-                mesh = self.server.mesh
-                if mesh is None:
-                    if self.server.mesh_init_error is not None:
-                        raise MeshOperationError(
-                            f"Mesh broker unavailable: {self.server.mesh_init_error}",
-                            code="mesh_unavailable",
-                            http_status=503,
-                            hint="Repair or inspect SIMBOX_HOME/mesh before using mesh endpoints.",
-                        )
-                    raise HostCheckError("Enable console authentication to use the multi-node mesh")
-                if path == "/api/mesh/jobs":
-                    declared_len = getattr(self, "_declared_body_len", 0)
-                    if declared_len > MAX_MESH_REQUEST_BYTES:
-                        raise MeshOperationError(
-                            f"Mesh job request ({declared_len} bytes) exceeds "
-                            f"{MAX_MESH_REQUEST_BYTES} byte limit",
-                            code="payload_too_large",
-                            http_status=413,
-                            hint="Reduce launch argument or parameter sizes before dispatching.",
-                        )
-                    data = self._read_json_body(MAX_MESH_REQUEST_BYTES)
-                else:
-                    data = self._read_json_body(_MAX_JSON_BODY_BYTES)
-                if path == "/api/mesh/join-code":
-                    raw_node_id = data.get("node_id")
-                    if raw_node_id is not None and not isinstance(raw_node_id, str):
-                        raise FabricError("'node_id' must be a string or null")
-                    raw_labels = data.get("labels", ())
-                    if not isinstance(raw_labels, (list, tuple)):
-                        raise FabricError("'labels' must be a list of strings")
-                    raw_ttl = data.get("ttl_seconds", DEFAULT_JOIN_CODE_TTL_SECONDS)
-                    if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int):
-                        raise FabricError("'ttl_seconds' must be an integer")
-                    issued = mesh.issue_join_code(
-                        node_id=raw_node_id,
-                        labels=raw_labels,
-                        ttl_seconds=raw_ttl,
-                    )
-                    self._send_json(200, {"ok": True, **issued})
-                elif path == "/api/mesh/revoke":
-                    raw_node_id = data.get("node_id")
-                    if not isinstance(raw_node_id, str) or not raw_node_id:
-                        raise FabricError("Missing required 'node_id' string")
-                    revoked = mesh.revoke_node(raw_node_id)
-                    self._send_json(
-                        200,
-                        {"ok": True, "node_id": raw_node_id, "revoked": revoked},
-                    )
-                else:
-                    result = mesh.submit_job(data)
-                    self._send_json(200, result)
-                return
-            if path == "/api/actions/install-engine":
-                self._read_json_body()
-                job = self.server.manager.trigger_install_engine()
-                self._send_json(202, {"ok": True, "job": job})
-                return
-
-            if path == "/api/actions/fetch-runtime":
-                body = self._read_json_body()
-                build_id = body.get("build_id")
-                if not isinstance(build_id, str) or not build_id.strip():
-                    raise HostCheckError("Missing required 'build_id' string")
-                job = self.server.manager.trigger_fetch_runtime(build_id.strip())
-                self._send_json(202, {"ok": True, "job": job})
-                return
-
-            if path == "/api/actions/setup-xcode-url":
-                body = self._read_json_body()
-                url = body.get("url")
-                if not isinstance(url, str) or not url.strip():
-                    raise HostCheckError("Missing required 'url' string")
-                raw_include_3d = body.get("include_3d_models", False)
-                if not isinstance(raw_include_3d, bool):
-                    raise HostCheckError("'include_3d_models' must be a JSON boolean")
-                job = self.server.manager.trigger_setup_xcode_url(
-                    url.strip(),
-                    include_3d_models=raw_include_3d,
-                )
-                self._send_json(202, {"ok": True, "job": job})
-                return
-
-            if path == "/api/actions/upload-xcode":
+                self._send_json(200, self._relay_command(path))
+            elif path in {"/api/mesh/join-code", "/api/mesh/revoke", "/api/mesh/jobs"}:
+                self._send_json(200, self._mesh_command(path))
+            elif path == "/api/actions/upload-xcode":
                 self._handle_upload_xcode()
-                return
-
-            if path == "/api/actions/setup-dev":
-                body = self._read_json_body()
-                raw_mode = body.get("mode", "no-xcode")
-                if not isinstance(raw_mode, str):
-                    raise HostCheckError("'mode' must be a string")
-                job = self.server.manager.trigger_setup_dev(raw_mode)
+            elif action != path and action in _JOB_ACTIONS:
+                job = self._start_action(action, self._read_json_body())
                 self._send_json(202, {"ok": True, "job": job})
-                return
-
-            if path == "/api/actions/boot-device":
-                body = self._read_json_body()
-                raw_name = body.get("name")
-                raw_preset = body.get("preset")
-                raw_gpu = body.get("gpu")
-                if raw_name is not None and not isinstance(raw_name, str):
-                    raise HostCheckError("'name' must be a string")
-                if raw_preset is not None and not isinstance(raw_preset, str):
-                    raise HostCheckError("'preset' must be a string")
-                if raw_gpu is not None and not isinstance(raw_gpu, str):
-                    raise HostCheckError("'gpu' must be a string")
-                job = self.server.manager.trigger_boot_device(
-                    name=raw_name,
-                    preset=raw_preset,
-                    gpu=raw_gpu,
-                )
-                self._send_json(202, {"ok": True, "job": job})
-                return
-
-            if path in {"/api/actions/freeze-device", "/api/actions/thaw-device"}:
-                body = self._read_json_body()
-                raw_name = body.get("name")
-                if not isinstance(raw_name, str) or not raw_name.strip():
-                    raise HostCheckError("Missing required 'name' string")
-                job = self.server.manager.trigger_freeze_or_thaw(
-                    raw_name.strip(),
-                    freeze=(path == "/api/actions/freeze-device"),
-                )
-                self._send_json(202, {"ok": True, "job": job})
-                return
-
-            self._send_json(404, {"ok": False, "error": "Not found"})
+            else:
+                self._refuse(404, "Not found")
         except DiskSpaceError as exc:
             with contextlib.suppress(OSError):
-                self._send_json(507, {"ok": False, "error": exc.message, "hint": exc.hint})
+                self._refuse(507, exc.message, hint=exc.hint)
         except FabricError as exc:
             self._send_fabric_error_response(exc)
-        except SimboxError as exc:
-            if self.server._shutdown_signaled or self.server.manager.stop_event.is_set():
+        except (SimboxError, OSError) as exc:
+            if self._stopping():
                 self.close_connection = True
                 return
-            status = 409 if "already running" in exc.message.lower() else 400
             with contextlib.suppress(OSError):
-                self._send_json(status, {"ok": False, "error": exc.message, "hint": exc.hint})
-        except OSError as exc:
-            if self.server._shutdown_signaled or self.server.manager.stop_event.is_set():
-                self.close_connection = True
-                return
-            status = 507 if exc.errno == errno.ENOSPC else 500
-            with contextlib.suppress(OSError):
-                self._send_json(status, {"ok": False, "error": f"Filesystem or I/O error: {exc}"})
+                if isinstance(exc, SimboxError):
+                    status = 409 if "already running" in exc.message.lower() else 400
+                    self._refuse(status, exc.message, hint=exc.hint)
+                else:
+                    status = 507 if exc.errno == errno.ENOSPC else 500
+                    self._refuse(status, f"Filesystem or I/O error: {exc}")
+
+    def _relay_command(self, path: str) -> dict[str, Any]:
+        relay = self.server.relay
+        if relay is None:
+            raise HostCheckError("Enable console authentication to use workers")
+        data = self._read_json_body()
+        if path == "/api/worker/code":
+            return {"code": relay.issue()}
+        if path == "/api/worker/revoke":
+            relay.revoke()
+            return {"ok": True}
+        return relay.submit(data)
+
+    def _mesh_command(self, path: str) -> dict[str, Any]:
+        mesh = self.server.mesh
+        if mesh is None:
+            if self.server.mesh_init_error is not None:
+                raise MeshOperationError(
+                    f"Mesh broker unavailable: {self.server.mesh_init_error}",
+                    code="mesh_unavailable",
+                    hint=_MESH_REPAIR_HINT,
+                )
+            raise HostCheckError(_MESH_NEEDS_AUTH)
+        if path == "/api/mesh/jobs":
+            if self._declared_body_len > MAX_MESH_REQUEST_BYTES:
+                raise MeshOperationError(
+                    f"Mesh job request ({self._declared_body_len} bytes) exceeds "
+                    f"{MAX_MESH_REQUEST_BYTES} byte limit",
+                    code="payload_too_large",
+                    hint="Reduce launch argument or parameter sizes before dispatching.",
+                )
+            return mesh.submit_job(self._read_json_body(MAX_MESH_REQUEST_BYTES))
+        data = self._read_json_body()
+        node_id = data.get("node_id")
+        if path == "/api/mesh/revoke":
+            if not isinstance(node_id, str) or not node_id:
+                raise FabricError("Missing required 'node_id' string")
+            return {"ok": True, "node_id": node_id, "revoked": mesh.revoke_node(node_id)}
+        if node_id is not None and not isinstance(node_id, str):
+            raise FabricError("'node_id' must be a string or null")
+        labels = data.get("labels", ())
+        if not isinstance(labels, (list, tuple)):
+            raise FabricError("'labels' must be a list of strings")
+        ttl = data.get("ttl_seconds", DEFAULT_JOIN_CODE_TTL_SECONDS)
+        if isinstance(ttl, bool) or not isinstance(ttl, int):
+            raise FabricError("'ttl_seconds' must be an integer")
+        return {"ok": True, **mesh.issue_join_code(node_id=node_id, labels=labels, ttl_seconds=ttl)}
+
+    def _start_action(self, action: str, body: dict[str, Any]) -> dict[str, Any]:
+        manager = self.server.manager
+        if action == "install-engine":
+            return manager.trigger_install_engine()
+        if action == "fetch-runtime":
+            return manager.trigger_fetch_runtime(_required_text_field(body, "build_id"))
+        if action == "setup-xcode-url":
+            url = _required_text_field(body, "url")
+            include_3d = body.get("include_3d_models", False)
+            if not isinstance(include_3d, bool):
+                raise HostCheckError("'include_3d_models' must be a JSON boolean")
+            return manager.trigger_setup_xcode_url(url, include_3d_models=include_3d)
+        if action == "setup-dev":
+            mode = body.get("mode", "no-xcode")
+            if not isinstance(mode, str):
+                raise HostCheckError("'mode' must be a string")
+            return manager.trigger_setup_dev(mode)
+        if action == "boot-device":
+            name, preset, gpu = (_text_field(body, key) for key in ("name", "preset", "gpu"))
+            return manager.trigger_boot_device(name=name, preset=preset, gpu=gpu)
+        if action in ("freeze-device", "thaw-device"):
+            name = _required_text_field(body, "name")
+            return manager.trigger_freeze_or_thaw(name, freeze=action == "freeze-device")
+        raise HostCheckError(f"Unknown action: {action}")
 
     def _send_fabric_error_response(self, exc: FabricError) -> None:
-        if self.server._shutdown_signaled or self.server.manager.stop_event.is_set():
+        error = exc.message
+        if self._stopping():
             self.close_connection = True
-            err_payload: dict[str, Any] = {
-                "ok": False,
-                "error": exc.message or "Server is restarting",
-                "hint": exc.hint,
-                "type": type(exc).__name__,
-            }
-            if isinstance(exc, MeshOperationError):
-                err_payload["code"] = exc.code
-                if exc.op_id is not None:
-                    err_payload["op_id"] = exc.op_id
-                if exc.outcome is not None:
-                    err_payload["outcome"] = exc.outcome
-            with contextlib.suppress(OSError):
-                self._send_json(503, err_payload)
-            return
-
-        if isinstance(exc, MeshOperationError):
+            status, error = 503, error or "Server is restarting"
+        elif isinstance(exc, MeshOperationError):
             status = exc.http_status
-            payload_out: dict[str, Any] = {
-                "ok": False,
-                "error": exc.message,
-                "code": exc.code,
-                "hint": exc.hint,
-                "type": type(exc).__name__,
-            }
-            if exc.op_id is not None:
-                payload_out["op_id"] = exc.op_id
-            if exc.outcome is not None:
-                payload_out["outcome"] = exc.outcome
         else:
-            status = _classify_fabric_error_status(exc.message)
-            payload_out = {
-                "ok": False,
-                "error": exc.message,
-                "hint": exc.hint,
-                "type": type(exc).__name__,
-            }
+            status = _classify_fabric_error_status(error)
         with contextlib.suppress(OSError):
-            self._send_json(status, payload_out)
+            self._refuse(status, error, **_fabric_error_fields(exc))
 
     def _handle_worker_frame(self, query: str) -> None:
         """Serve authenticated conditional GET/HEAD PNG worker frames with strong ETag."""
@@ -1466,101 +1418,67 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         relay = self.server.relay
         if relay is None:
-            self._send_json(
-                400,
-                {"ok": False, "error": "Enable console authentication to use workers"},
-            )
+            self._refuse(400, "Enable console authentication to use workers")
             return
         if not query or has_control_chars(query):
-            self._send_json(
-                400, {"ok": False, "error": "Missing or invalid 'name' query parameter"}
-            )
+            self._refuse(400, "Missing or invalid 'name' query parameter")
             return
-        params = urllib.parse.parse_qs(query, keep_blank_values=True, strict_parsing=False)
-        names = params.get("name")
+        names = urllib.parse.parse_qs(query, keep_blank_values=True).get("name")
         if not names or len(names) != 1:
-            self._send_json(400, {"ok": False, "error": "Expected a single 'name' query parameter"})
+            self._refuse(400, "Expected a single 'name' query parameter")
             return
-        raw_name = names[0]
-        if not raw_name or has_control_chars(raw_name) or not targetable(raw_name):
-            self._send_json(400, {"ok": False, "error": "Invalid worker device name"})
+        if not names[0] or has_control_chars(names[0]) or not targetable(names[0]):
+            self._refuse(400, "Invalid worker device name")
             return
 
         try:
-            result = relay.submit({"op": "frame", "name": raw_name})
+            result = relay.submit({"op": "frame", "name": names[0]})
         except SimboxError as exc:
-            if self.server._shutdown_signaled or self.server.manager.stop_event.is_set():
-                self.close_connection = True
+            if self._stopping():
                 with contextlib.suppress(OSError):
-                    self._send_json(503, {"ok": False, "error": "Restarting"})
+                    self._refuse(503, "Restarting", close=True)
                 return
             lower = exc.message.lower()
             if "offline" in lower or "disconnected" in lower:
                 status = 503
             elif "timed out" in lower:
                 status = 504
-            elif "busy" in lower:
-                status = 409
             else:
-                status = 400
-            self._send_json(status, {"ok": False, "error": exc.message, "hint": exc.hint})
+                status = 409 if "busy" in lower else 400
+            self._refuse(status, exc.message, hint=exc.hint)
             return
         except OSError as exc:
-            if self.server._shutdown_signaled or self.server.manager.stop_event.is_set():
+            if self._stopping():
                 self.close_connection = True
-                return
-            self._send_json(500, {"ok": False, "error": f"Worker frame transport error: {exc}"})
+            else:
+                self._refuse(500, f"Worker frame transport error: {exc}")
             return
 
         if not isinstance(result, dict) or result.get("ok") is not True:
-            err_msg = (
-                result.get("error")
-                if isinstance(result, dict) and isinstance(result.get("error"), str)
-                else "Worker frame capture failed"
-            )
-            self._send_json(502, {"ok": False, "error": err_msg})
+            error = result.get("error") if isinstance(result, dict) else None
+            self._refuse(502, error if isinstance(error, str) else "Worker frame capture failed")
             return
-
         try:
             frame = (
                 result if isinstance(result, ValidatedFrame) else ValidatedFrame(result.get("png"))
             )
         except ValueError:
-            self._send_json(502, {"ok": False, "error": "Worker returned invalid PNG frame"})
-            return
-        png_bytes = frame.raw
-
-        etag = f'"{hashlib.sha256(png_bytes).hexdigest()}"'
-        inm_headers = _get_all_headers(self.headers, "If-None-Match")
-        not_modified = any(if_none_match_matches(raw_inm, etag) for raw_inm in inm_headers)
-
-        must_close = self._must_close_connection()
-        if must_close:
-            self.close_connection = True
-
-        if not_modified:
-            self.send_response(304)
-            self._send_security_headers()
-            self.send_header("ETag", etag)
-            self.send_header("Cache-Control", "private, no-cache")
-            self.send_header("Vary", "Authorization, Cookie")
-            if must_close:
-                self.send_header("Connection", "close")
-            self.end_headers()
+            self._refuse(502, "Worker returned invalid PNG frame")
             return
 
-        self.send_response(200)
-        self._send_security_headers()
-        self.send_header("Content-Type", "image/png")
-        self.send_header("ETag", etag)
-        self.send_header("Cache-Control", "private, no-cache")
-        self.send_header("Vary", "Authorization, Cookie")
-        self.send_header("Content-Length", str(len(png_bytes)))
-        if must_close:
-            self.send_header("Connection", "close")
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(png_bytes)
+        etag = f'"{hashlib.sha256(frame.raw).hexdigest()}"'
+        headers = [
+            ("ETag", etag),
+            ("Cache-Control", "private, no-cache"),
+            ("Vary", "Authorization, Cookie"),
+        ]
+        if any(
+            if_none_match_matches(raw, etag)
+            for raw in _get_all_headers(self.headers, "If-None-Match")
+        ):
+            self._respond(304, headers)
+        else:
+            self._respond(200, [("Content-Type", "image/png"), *headers], frame.raw)
 
     def _worker_exchange(self, path: str) -> None:
         relay = self.server.relay
@@ -1592,180 +1510,157 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
         except OSError:
             self._send_json(500, {"error": "Worker registration or transport failed"})
 
-    def _mesh_worker_exchange(self, path: str) -> None:
+    def _worker_mesh(self) -> MeshBroker | None:
+        """Return the mesh for a worker request, or refuse the request and return None."""
         mesh = self.server.mesh
-        auth = self.headers.get("Authorization", "")
-        has_mesh_scheme = auth.startswith("Mesh ")
-        token = auth.removeprefix("Mesh ") if has_mesh_scheme else ""
-        valid_token = has_mesh_scheme and bool(token) and token.isascii()
-
         if mesh is None:
-            if self.server._shutdown_signaled:
-                self._send_json(503, {"ok": False, "error": "Restarting"})
-            elif self.server.mesh_init_error is not None:
-                self._send_json(
-                    503,
-                    {
-                        "ok": False,
-                        "code": "mesh_unavailable",
-                        "error": "Mesh broker unavailable",
-                    },
-                )
+            if self.server.mesh_init_error is not None and not self.server._shutdown_signaled:
+                self._refuse(503, "Mesh broker unavailable", code="mesh_unavailable")
             else:
-                self.close_connection = True
-                self._send_json(401, {"ok": False, "error": "Mesh broker is not enabled"})
-            return
+                self._refuse_worker("Mesh broker is not enabled")
+        return mesh
 
+    def _mesh_token(self) -> str:
+        """Return the worker's mesh credential, or an empty string when there is no usable one."""
+        auth = self.headers.get("Authorization", "")
+        token = auth.removeprefix("Mesh ") if auth.startswith("Mesh ") else ""
+        return token if token.isascii() else ""
+
+    def _mesh_worker_exchange(self, path: str) -> None:
+        mesh = self._worker_mesh()
+        if mesh is None:
+            return
+        token = self._mesh_token()
+        pairing = path == "/mesh/pair"
+        refusal = (
+            "Invalid or expired mesh join code" if pairing else "Invalid or revoked mesh credential"
+        )
+        limit = _MAX_JSON_BODY_BYTES if pairing else MAX_MESH_BODY_BYTES
         try:
-            if path == "/mesh/pair":
-                if not valid_token:
-                    if self.server._shutdown_signaled:
-                        self._send_json(503, {"ok": False, "error": "Restarting"})
-                    else:
-                        self.close_connection = True
-                        self._send_json(
-                            401, {"ok": False, "error": "Invalid or expired mesh join code"}
-                        )
-                    return
-                declared = getattr(self, "_declared_body_len", 0)
-                if declared > _MAX_JSON_BODY_BYTES:
-                    self.close_connection = True
-                    self._send_json(
-                        413,
-                        {
-                            "ok": False,
-                            "error": (
-                                f"Mesh pair payload ({declared} bytes) exceeds "
-                                f"{_MAX_JSON_BODY_BYTES} byte limit"
-                            ),
-                        },
-                    )
-                    return
-                data = self._read_json_body(_MAX_JSON_BODY_BYTES)
+            if not token or (not pairing and mesh.authenticate_worker(token) is None):
+                self._refuse_worker(refusal)
+                return
+            if self._declared_body_len > limit:
+                self._refuse(
+                    413,
+                    f"Mesh {'pair' if pairing else 'poll'} payload "
+                    f"({self._declared_body_len} bytes) exceeds {limit} byte limit",
+                    close=True,
+                )
+                return
+            data = self._read_json_body(limit)
+            if pairing:
                 with self.server._shutdown_lock:
                     shutting_down = self.server._shutdown_signaled
                 if shutting_down:
-                    self._send_json(503, {"ok": False, "error": "Restarting"})
+                    self._refuse(503, "Restarting")
                     return
                 paired = mesh.pair(token, data)
-                if paired is None:
-                    if self.server._shutdown_signaled:
-                        self._send_json(503, {"ok": False, "error": "Restarting"})
-                    else:
-                        self.close_connection = True
-                        self._send_json(
-                            401, {"ok": False, "error": "Invalid or expired mesh join code"}
-                        )
-                    return
-                self._send_json(200, {"ok": True, **paired})
-                return
-
-            if not valid_token or mesh.authenticate_worker(token) is None:
-                if self.server._shutdown_signaled:
-                    self._send_json(503, {"ok": False, "error": "Restarting"})
-                else:
-                    self.close_connection = True
-                    self._send_json(
-                        401, {"ok": False, "error": "Invalid or revoked mesh credential"}
-                    )
-                return
-
-            declared = getattr(self, "_declared_body_len", 0)
-            if declared > MAX_MESH_BODY_BYTES:
-                self.close_connection = True
-                self._send_json(
-                    413,
-                    {
-                        "ok": False,
-                        "error": (
-                            f"Mesh poll payload ({declared} bytes) exceeds "
-                            f"{MAX_MESH_BODY_BYTES} byte limit"
-                        ),
-                    },
-                )
-                return
-
-            data = self._read_json_body(MAX_MESH_BODY_BYTES)
-            response = mesh.poll(token, data)
+                response = None if paired is None else {"ok": True, **paired}
+            else:
+                response = mesh.poll(token, data)
             if response is None:
-                if self.server._shutdown_signaled:
-                    self._send_json(503, {"ok": False, "error": "Restarting"})
-                else:
-                    self.close_connection = True
-                    self._send_json(
-                        401, {"ok": False, "error": "Invalid or revoked mesh credential"}
-                    )
-                return
-            self._send_json(200, response)
+                self._refuse_worker(refusal)
+            else:
+                self._send_json(200, response)
         except MeshOperationError as exc:
-            worker_err: dict[str, Any] = {
-                "ok": False,
-                "error": exc.message,
-                "code": exc.code,
-                "hint": exc.hint,
-                "type": type(exc).__name__,
-            }
-            if exc.op_id is not None:
-                worker_err["op_id"] = exc.op_id
+            fields = _fabric_error_fields(exc)
+            fields.pop("outcome", None)
             with contextlib.suppress(OSError):
-                self._send_json(exc.http_status, worker_err)
+                self._refuse(exc.http_status, exc.message, **fields)
         except (SimboxError, ValueError, RecursionError) as exc:
             msg = exc.message if isinstance(exc, SimboxError) else (str(exc) or type(exc).__name__)
             with contextlib.suppress(OSError):
-                self._send_json(400, {"ok": False, "error": msg})
+                self._refuse(400, msg)
         except ConnectionError:
             self.close_connection = True
         except OSError:
             with contextlib.suppress(OSError):
-                self._send_json(
-                    500, {"ok": False, "error": "Mesh worker registration or transport failed"}
-                )
+                self._refuse(500, "Mesh worker registration or transport failed")
 
-    def _require_enabled_mesh_for_operator(self) -> MeshBroker | None:
-        mesh = self.server.mesh
-        if mesh is not None:
-            return mesh
+    def _operator_mesh_ready(self) -> bool:
+        if self.server.mesh is not None:
+            return True
         if self.server.mesh_init_error is not None:
-            self._send_json(
+            self._refuse(
                 503,
-                {
-                    "ok": False,
-                    "code": "mesh_unavailable",
-                    "error": f"Mesh broker unavailable: {self.server.mesh_init_error}",
-                    "hint": "Repair or inspect SIMBOX_HOME/mesh before using mesh endpoints.",
-                },
+                f"Mesh broker unavailable: {self.server.mesh_init_error}",
+                code="mesh_unavailable",
+                hint=_MESH_REPAIR_HINT,
             )
-            return None
-        self._send_json(
-            400,
-            {
-                "ok": False,
-                "error": "Enable console authentication to use the multi-node mesh",
-            },
-        )
-        return None
+        else:
+            self._refuse(400, _MESH_NEEDS_AUTH)
+        return False
 
-    def _extract_worker_cas_headers(self) -> tuple[str, str, int, str] | None:
-        auth = self.headers.get("Authorization", "")
-        has_mesh_scheme = auth.startswith("Mesh ")
-        token = auth.removeprefix("Mesh ") if has_mesh_scheme else ""
-        if not has_mesh_scheme or not token or not token.isascii():
-            self.close_connection = True
-            self._send_json(401, {"ok": False, "error": "Invalid or revoked mesh credential"})
-            return None
-        raw_session = self.headers.get("X-Simbox-Session-Id", "")
+    def _handle_worker_cas(self, path: str, *, upload: bool) -> None:
+        mesh = self._worker_mesh()
+        if mesh is None:
+            return
+        raw_aid = path.removeprefix("/mesh/artifacts/")
+        if "/" in raw_aid:
+            self._refuse(404, "Not found")
+            return
+        token = self._mesh_token()
+        if not token:
+            self._refuse(401, "Invalid or revoked mesh credential", close=True)
+            return
         raw_gen = self.headers.get("X-Simbox-Lease-Generation", "")
-        raw_op_id = self.headers.get("X-Simbox-Op-Id", "")
         try:
-            session_id = validate_session_id(raw_session)
+            session_id = validate_session_id(self.headers.get("X-Simbox-Session-Id", ""))
             if not raw_gen.isascii() or not raw_gen.isdigit() or len(raw_gen) > 20:
                 raise FabricError("Invalid X-Simbox-Lease-Generation header")
-            lease_gen = validate_lease_generation(int(raw_gen))
-            op_id = validate_op_id(raw_op_id)
+            generation = validate_lease_generation(int(raw_gen))
+            op_id = validate_op_id(self.headers.get("X-Simbox-Op-Id", ""))
         except FabricError as exc:
-            self._send_json(400, {"ok": False, "error": exc.message, "code": "invalid_cas_headers"})
-            return None
-        return token, session_id, lease_gen, op_id
+            self._refuse(400, exc.message, code="invalid_cas_headers")
+            return
+        lease = _Lease(session_id=session_id, lease_generation=generation, op_id=op_id)
+        if upload:
+            self._upload_worker_artifact(mesh, raw_aid, token, lease)
+        else:
+            with self._cas_errors("CAS artifact download failed", explain=False):
+                aid = validate_cas_artifact_id(raw_aid)
+                mesh.authorize_worker_artifact_download(token, artifact_id=aid, **lease)
+                self._stream_cas_download(aid)
+
+    @contextlib.contextmanager
+    def _cas_errors(self, failure: str, *, explain: bool = True) -> Iterator[None]:
+        """Answer a failed artifact transfer; ``explain`` adds the cause of a storage failure."""
+        try:
+            yield
+        except DiskSpaceError as exc:
+            with contextlib.suppress(OSError):
+                self._refuse(507, exc.message, hint=exc.hint)
+        except FabricError as exc:
+            if isinstance(exc, MeshOperationError) and exc.http_status == 401:
+                self.close_connection = True
+            self._send_fabric_error_response(exc)
+        except ConnectionError:
+            self.close_connection = True
+        except OSError as exc:
+            status = 507 if explain and exc.errno == errno.ENOSPC else 500
+            with contextlib.suppress(OSError):
+                self._refuse(status, f"{failure}: {exc}" if explain else failure)
+
+    @contextlib.contextmanager
+    def _own_socket_timeout(self) -> Iterator[None]:
+        """Restore the connection's timeout after a transfer that changes it."""
+        previous: list[float | None] = []
+        with contextlib.suppress(OSError):
+            previous.append(self.connection.gettimeout())
+        try:
+            yield
+        finally:
+            if previous:
+                with contextlib.suppress(OSError):
+                    self.connection.settimeout(previous[0])
+
+    def _limit_next_io(self, deadline: float) -> None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise TimeoutError
+        with contextlib.suppress(OSError):
+            self.connection.settimeout(min(_HANDLER_SOCKET_TIMEOUT, max(0.05, remaining)))
 
     def _stream_cas_download(self, artifact_id: str) -> None:
         store = ArtifactStore(self.server.paths)
@@ -1775,140 +1670,69 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             try:
                 pack_artifact_archive(store, artifact_id, tmp_path)
             except ArtifactUnavailable:
-                self._send_json(
-                    404,
-                    {
-                        "ok": False,
-                        "code": "artifact_not_found",
-                        "error": f"CAS artifact {artifact_id!r} not found",
-                    },
+                self._refuse(
+                    404, f"CAS artifact {artifact_id!r} not found", code="artifact_not_found"
                 )
                 return
             size = tmp_path.stat().st_size
-            must_close = self._must_close_connection()
-            if must_close:
-                self.close_connection = True
-            self.send_response(200)
-            self._send_security_headers(is_api=True)
-            self.send_header("Content-Type", "application/gzip")
-            self.send_header("Content-Length", str(size))
-            if must_close:
-                self.send_header("Connection", "close")
-            self.end_headers()
-            if self.command != "HEAD":
-                deadline = time.monotonic() + _CAS_TRANSFER_DEADLINE_SECONDS
-                timeout_saved = False
-                prev_timeout: float | None = None
-                with contextlib.suppress(OSError):
-                    prev_timeout = self.connection.gettimeout()
-                    timeout_saved = True
+            headers = [("Content-Type", "application/gzip"), ("Content-Length", str(size))]
+            self._respond(200, headers, is_api=True)
+            if self.command == "HEAD":
+                return
+            deadline = time.monotonic() + _CAS_TRANSFER_DEADLINE_SECONDS
+            with self._own_socket_timeout(), tmp_path.open("rb") as fh:
                 try:
-                    with tmp_path.open("rb") as fh:
-                        while True:
-                            rem_time = deadline - time.monotonic()
-                            if rem_time <= 0.0:
-                                self.close_connection = True
-                                raise ConnectionError("CAS artifact download timed out")
-                            chunk = fh.read(_CAS_STREAM_CHUNK_BYTES)
-                            if not chunk:
-                                break
-                            with contextlib.suppress(OSError):
-                                self.connection.settimeout(
-                                    min(_HANDLER_SOCKET_TIMEOUT, max(0.05, rem_time))
-                                )
-                            try:
-                                self.wfile.write(chunk)
-                            except TimeoutError as exc:
-                                self.close_connection = True
-                                raise ConnectionError("CAS artifact download timed out") from exc
-                finally:
-                    if timeout_saved:
-                        with contextlib.suppress(OSError):
-                            self.connection.settimeout(prev_timeout)
+                    self._limit_next_io(deadline)
+                    while chunk := fh.read(_CAS_STREAM_CHUNK_BYTES):
+                        self.wfile.write(chunk)
+                        self._limit_next_io(deadline)
+                except TimeoutError as exc:
+                    raise ConnectionError("CAS artifact download timed out") from exc
         finally:
             with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
 
     def _stream_cas_upload_to_store(self, artifact_id: str) -> dict[str, Any] | None:
-        declared = getattr(self, "_declared_body_len", 0)
-        if declared <= 0:
-            self._send_json(400, {"ok": False, "error": "Missing required CAS archive body"})
+        remaining = self._declared_body_len
+        if remaining <= 0:
+            self._refuse(400, "Missing required CAS archive body")
             return None
-        if declared > MAX_CAS_WIRE_BYTES:
-            self.close_connection = True
-            self._send_json(
+        if remaining > MAX_CAS_WIRE_BYTES:
+            self._refuse(
                 413,
-                {
-                    "ok": False,
-                    "code": "payload_too_large",
-                    "error": (
-                        f"CAS archive ({declared} bytes) exceeds "
-                        f"{MAX_CAS_WIRE_BYTES} byte wire limit"
-                    ),
-                },
+                f"CAS archive ({remaining} bytes) exceeds {MAX_CAS_WIRE_BYTES} byte wire limit",
+                close=True,
+                code="payload_too_large",
             )
             return None
         store = ArtifactStore(self.server.paths)
         store.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         tmp_path = store.root / f".cas-ul-{secrets.token_hex(8)}.tar.gz"
         if not self.server.register_active_upload(self.connection):
-            self._send_json(503, {"ok": False, "error": "Restarting"})
+            self._refuse(503, "Restarting")
             return None
         deadline = time.monotonic() + _CAS_TRANSFER_DEADLINE_SECONDS
-        remaining = declared
-        timeout_saved = False
-        prev_timeout: float | None = None
-        with contextlib.suppress(OSError):
-            prev_timeout = self.connection.gettimeout()
-            timeout_saved = True
         try:
-            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(tmp_path, flags, 0o600)
-            try:
-                rfile_read = (
-                    self.rfile.read1
-                    if callable(getattr(self.rfile, "read1", None))
-                    else self.rfile.read
-                )
-                with os.fdopen(fd, "wb") as fh:
-                    fd = -1
+            with self._own_socket_timeout():
+                with open(tmp_path, "xb", opener=_open_private) as fh:
                     while remaining > 0:
-                        rem_time = deadline - time.monotonic()
-                        if rem_time <= 0.0:
-                            self._body_consumed = False
-                            raise MeshOperationError(
-                                "CAS artifact upload timed out",
-                                code="upload_timeout",
-                                http_status=408,
-                            )
-                        with contextlib.suppress(OSError):
-                            self.connection.settimeout(
-                                min(_HANDLER_SOCKET_TIMEOUT, max(0.05, rem_time))
-                            )
                         try:
-                            chunk = rfile_read(min(_CAS_STREAM_CHUNK_BYTES, remaining))
+                            self._limit_next_io(deadline)
+                            chunk = self.rfile.read1(min(_CAS_STREAM_CHUNK_BYTES, remaining))
                         except TimeoutError as exc:
-                            self._body_consumed = False
                             raise MeshOperationError(
-                                "CAS artifact upload timed out",
-                                code="upload_timeout",
-                                http_status=408,
+                                "CAS artifact upload timed out", code="upload_timeout"
                             ) from exc
                         if not chunk:
-                            self._body_consumed = False
                             raise FabricError("Truncated CAS artifact upload body")
                         fh.write(chunk)
                         remaining -= len(chunk)
                     fh.flush()
                     os.fsync(fh.fileno())
-            finally:
-                if fd != -1:
-                    with contextlib.suppress(OSError):
-                        os.close(fd)
-            self._body_consumed = True
-            stored = unpack_and_import_artifact_archive(
-                tmp_path, expected_artifact_id=artifact_id, store=store
-            )
+                self._body_consumed = True
+                stored = unpack_and_import_artifact_archive(
+                    tmp_path, expected_artifact_id=artifact_id, store=store
+                )
             return {
                 "ok": True,
                 "artifact_id": stored.artifact_id,
@@ -1920,227 +1744,94 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                 "file_count": stored.file_count,
             }
         finally:
-            if timeout_saved:
-                with contextlib.suppress(OSError):
-                    self.connection.settimeout(prev_timeout)
             self.server.unregister_active_upload()
             with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
 
-    def _handle_operator_cas_get(self, path: str) -> None:
-        if not self._check_auth():
-            return
-        if self._require_enabled_mesh_for_operator() is None:
-            return
-        rest = path.removeprefix("/api/mesh/artifacts/")
-        is_exists = False
-        if rest.endswith("/exists"):
-            is_exists = True
-            raw_aid = rest.removesuffix("/exists")
-        else:
-            raw_aid = rest
-        if "/" in raw_aid:
-            self._send_json(404, {"ok": False, "error": "Not found"})
-            return
-        try:
-            aid = validate_cas_artifact_id(raw_aid)
-            if is_exists:
-                store = ArtifactStore(self.server.paths)
-                exists = store.verify(aid)
-                self._send_json(
-                    200,
-                    {
-                        "ok": True,
-                        "artifact_id": aid,
-                        "exists": exists,
-                        "manifest": store.get_manifest(aid).to_dict() if exists else None,
-                    },
-                )
-                return
-            self._stream_cas_download(aid)
-        except DiskSpaceError as exc:
-            with contextlib.suppress(OSError):
-                self._send_json(507, {"ok": False, "error": exc.message, "hint": exc.hint})
-        except FabricError as exc:
-            self._send_fabric_error_response(exc)
-        except ConnectionError:
-            self.close_connection = True
-        except OSError as exc:
-            status = 507 if exc.errno == errno.ENOSPC else 500
-            with contextlib.suppress(OSError):
-                self._send_json(status, {"ok": False, "error": f"CAS storage error: {exc}"})
-
-    def _handle_operator_cas_put(self, path: str) -> None:
-        if not self._check_auth(require_csrf_header=True, require_same_origin=True):
-            return
-        if self._require_enabled_mesh_for_operator() is None:
+    def _handle_operator_cas(self, path: str, *, upload: bool) -> None:
+        if (
+            not self._check_auth(require_csrf_header=upload, require_same_origin=upload)
+            or not self._operator_mesh_ready()
+        ):
             return
         raw_aid = path.removeprefix("/api/mesh/artifacts/")
+        check_only = not upload and raw_aid.endswith("/exists")
+        if check_only:
+            raw_aid = raw_aid.removesuffix("/exists")
         if "/" in raw_aid:
-            self._send_json(404, {"ok": False, "error": "Not found"})
+            self._refuse(404, "Not found")
             return
-        try:
+        with self._cas_errors("CAS storage error"):
             aid = validate_cas_artifact_id(raw_aid)
-            result = self._stream_cas_upload_to_store(aid)
-            if result is not None:
-                self._send_json(200, result)
-        except DiskSpaceError as exc:
-            with contextlib.suppress(OSError):
-                self._send_json(507, {"ok": False, "error": exc.message, "hint": exc.hint})
-        except FabricError as exc:
-            self._send_fabric_error_response(exc)
-        except ConnectionError:
-            self.close_connection = True
-        except OSError as exc:
-            status = 507 if exc.errno == errno.ENOSPC else 500
-            with contextlib.suppress(OSError):
-                self._send_json(status, {"ok": False, "error": f"CAS storage error: {exc}"})
-
-    def _handle_worker_cas_get(self, path: str) -> None:
-        mesh = self.server.mesh
-        if mesh is None:
-            if self.server._shutdown_signaled:
-                self._send_json(503, {"ok": False, "error": "Restarting"})
-            elif self.server.mesh_init_error is not None:
+            if upload:
+                result = self._stream_cas_upload_to_store(aid)
+                if result is not None:
+                    self._send_json(200, result)
+            elif check_only:
+                store = ArtifactStore(self.server.paths)
+                exists = store.verify(aid)
+                manifest = store.get_manifest(aid).to_dict() if exists else None
                 self._send_json(
-                    503,
-                    {"ok": False, "code": "mesh_unavailable", "error": "Mesh broker unavailable"},
+                    200, {"ok": True, "artifact_id": aid, "exists": exists, "manifest": manifest}
                 )
             else:
-                self.close_connection = True
-                self._send_json(401, {"ok": False, "error": "Mesh broker is not enabled"})
-            return
-        raw_aid = path.removeprefix("/mesh/artifacts/")
-        if "/" in raw_aid:
-            self._send_json(404, {"ok": False, "error": "Not found"})
-            return
-        hdrs = self._extract_worker_cas_headers()
-        if hdrs is None:
-            return
-        token, session_id, lease_gen, op_id = hdrs
-        try:
-            aid = validate_cas_artifact_id(raw_aid)
-            mesh.authorize_worker_artifact_download(
-                token,
-                session_id=session_id,
-                lease_generation=lease_gen,
-                op_id=op_id,
-                artifact_id=aid,
-            )
-            self._stream_cas_download(aid)
-        except MeshOperationError as exc:
-            if exc.http_status == 401:
-                self.close_connection = True
-            self._send_fabric_error_response(exc)
-        except DiskSpaceError as exc:
-            with contextlib.suppress(OSError):
-                self._send_json(507, {"ok": False, "error": exc.message, "hint": exc.hint})
-        except FabricError as exc:
-            self._send_fabric_error_response(exc)
-        except ConnectionError:
-            self.close_connection = True
-        except OSError:
-            with contextlib.suppress(OSError):
-                self._send_json(500, {"ok": False, "error": "CAS artifact download failed"})
+                self._stream_cas_download(aid)
 
-    def _handle_worker_cas_put(self, path: str) -> None:
-        mesh = self.server.mesh
-        if mesh is None:
-            if self.server._shutdown_signaled:
-                self._send_json(503, {"ok": False, "error": "Restarting"})
-            elif self.server.mesh_init_error is not None:
-                self._send_json(
-                    503,
-                    {"ok": False, "code": "mesh_unavailable", "error": "Mesh broker unavailable"},
-                )
-            else:
-                self.close_connection = True
-                self._send_json(401, {"ok": False, "error": "Mesh broker is not enabled"})
-            return
-        raw_aid = path.removeprefix("/mesh/artifacts/")
-        if "/" in raw_aid:
-            self._send_json(404, {"ok": False, "error": "Not found"})
-            return
-        hdrs = self._extract_worker_cas_headers()
-        if hdrs is None:
-            return
-        token, session_id, lease_gen, op_id = hdrs
+    def _upload_worker_artifact(
+        self, mesh: MeshBroker, raw_aid: str, token: str, lease: _Lease
+    ) -> None:
         slot_reserved = False
-        committed_aid: str | None = None
         try:
-            aid = validate_cas_artifact_id(raw_aid)
-            mesh.begin_worker_artifact_upload(
-                token,
-                session_id=session_id,
-                lease_generation=lease_gen,
-                op_id=op_id,
-                artifact_id=aid,
-            )
-            slot_reserved = True
-            result = self._stream_cas_upload_to_store(aid)
-            if result is not None:
-                committed_aid = aid
-                slot_reserved = False
-                mesh.finish_worker_artifact_upload(
-                    op_id=op_id,
-                    committed_artifact_id=committed_aid,
-                    token=token,
-                    session_id=session_id,
-                    lease_generation=lease_gen,
-                )
-                self._send_json(200, result)
-        except MeshOperationError as exc:
-            if exc.http_status == 401:
-                self.close_connection = True
-            self._send_fabric_error_response(exc)
-        except DiskSpaceError as exc:
-            with contextlib.suppress(OSError):
-                self._send_json(507, {"ok": False, "error": exc.message, "hint": exc.hint})
-        except FabricError as exc:
-            self._send_fabric_error_response(exc)
-        except ConnectionError:
-            self.close_connection = True
-        except OSError as exc:
-            status = 507 if exc.errno == errno.ENOSPC else 500
-            with contextlib.suppress(OSError):
-                self._send_json(
-                    status, {"ok": False, "error": f"CAS artifact upload failed: {exc}"}
-                )
+            with self._cas_errors("CAS artifact upload failed"):
+                aid = validate_cas_artifact_id(raw_aid)
+                mesh.begin_worker_artifact_upload(token, artifact_id=aid, **lease)
+                slot_reserved = True
+                result = self._stream_cas_upload_to_store(aid)
+                if result is not None:
+                    slot_reserved = False
+                    mesh.finish_worker_artifact_upload(
+                        committed_artifact_id=aid, token=token, **lease
+                    )
+                    self._send_json(200, result)
         finally:
             if slot_reserved:
-                with contextlib.suppress(MeshOperationError, FabricError):
-                    mesh.finish_worker_artifact_upload(op_id=op_id, committed_artifact_id=None)
+                with contextlib.suppress(FabricError):
+                    mesh.finish_worker_artifact_upload(
+                        op_id=lease["op_id"], committed_artifact_id=None
+                    )
+
+    def _session_cookie(self, session_id: str, max_age: int) -> list[tuple[str, str]]:
+        secure = "; Secure" if self._is_https_request() else ""
+        attributes = f"HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{secure}"
+        return [("Set-Cookie", f"{_SESSION_COOKIE_NAME}={session_id}; {attributes}")]
 
     def _handle_login(self) -> None:
+        auth = self.server.auth
         client_key = self._client_key()
-        if self.server.auth.is_rate_limited(client_key):
-            self._send_json(
-                429,
-                {"ok": False, "error": "Too many failed login attempts; try again later"},
-                extra_headers=[("Retry-After", str(int(_LOGIN_WINDOW_SECONDS)))],
-            )
+        if auth.is_rate_limited(client_key):
+            self._refuse_rate_limited("Too many failed login attempts; try again later")
             return
-
         try:
-            body = self._read_json_body()
+            token = self._read_json_body().get("token")
         except SimboxError as exc:
-            self._send_json(400, {"ok": False, "error": exc.message})
+            self._refuse(400, exc.message)
             return
-
-        token = body.get("token")
-        if not isinstance(token, str) or not self.server.auth.verify_token(token):
-            self.server.auth.record_failure(client_key)
-            self._send_json(401, {"ok": False, "error": "Invalid authentication token"})
+        if not isinstance(token, str) or not auth.verify_token(token):
+            auth.record_failure(client_key)
+            self._refuse(401, "Invalid authentication token")
             return
+        cookie = self._session_cookie(auth.create_session(), _SESSION_TTL_SECONDS)
+        self._send_json(200, {"ok": True}, extra_headers=cookie)
 
-        sid = self.server.auth.create_session()
-        cookie = (
-            f"{_SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Strict; "
-            f"Path=/; Max-Age={_SESSION_TTL_SECONDS}"
-        )
-        if self._is_https_request():
-            cookie += "; Secure"
-        self._send_json(200, {"ok": True}, extra_headers=[("Set-Cookie", cookie)])
+    def _handle_logout(self) -> None:
+        session_id = self._extract_session_cookie()
+        if session_id and self.headers.get("X-Simbox-Request") != "1":
+            self._refuse(403, "Missing X-Simbox-Request header on logout")
+            return
+        with contextlib.suppress(SimboxError):
+            self._read_json_body()
+        self.server.auth.revoke_session(session_id)
+        self._send_json(200, {"ok": True}, extra_headers=self._session_cookie("", 0))
 
     def _handle_upload_xcode(self) -> None:
         filename = self.headers.get("X-Simbox-Filename", "")
@@ -2186,50 +1877,36 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                 stop_event=self.server.manager.stop_event,
             )
             staged_file = stage_dir / f"upload{suffix}"
-            fd = os.open(staged_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
             received = 0
-            try:
-                with os.fdopen(fd, "wb") as sink:
-                    fd = -1
-                    while received < declared_len:
-                        if (
-                            self.server._shutdown_signaled
-                            or self.server.manager.stop_event.is_set()
-                        ):
-                            raise HostCheckError("Upload cancelled during server shutdown")
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise HostCheckError(
-                                "Xcode archive upload exceeded wall-clock deadline"
-                            )
-                        to_read = min(_UPLOAD_CHUNK_BYTES, declared_len - received)
-                        self.connection.settimeout(min(_HANDLER_SOCKET_TIMEOUT, remaining))
-                        try:
-                            # BufferedReader.read() can loop across many socket timeouts.
-                            chunk = self.rfile.read1(to_read)
-                        except TimeoutError as exc:
-                            raise HostCheckError("Xcode archive upload timed out") from exc
-                        if time.monotonic() >= deadline:
-                            raise HostCheckError(
-                                "Xcode archive upload exceeded wall-clock deadline"
-                            )
-                        if not chunk:
-                            raise HostCheckError(
-                                f"Upload truncated after {received} of {declared_len} bytes"
-                            )
-                        sink.write(chunk)
-                        received += len(chunk)
-                    sink.flush()
-                    os.fsync(sink.fileno())
-            finally:
-                if fd != -1:
-                    with contextlib.suppress(OSError):
-                        os.close(fd)
+            with open(staged_file, "xb", opener=_open_private) as sink:
+                while received < declared_len:
+                    if self._stopping():
+                        raise HostCheckError("Upload cancelled during server shutdown")
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise HostCheckError("Xcode archive upload exceeded wall-clock deadline")
+                    to_read = min(_UPLOAD_CHUNK_BYTES, declared_len - received)
+                    self.connection.settimeout(min(_HANDLER_SOCKET_TIMEOUT, remaining))
+                    try:
+                        # BufferedReader.read() can loop across many socket timeouts.
+                        chunk = self.rfile.read1(to_read)
+                    except TimeoutError as exc:
+                        raise HostCheckError("Xcode archive upload timed out") from exc
+                    if time.monotonic() >= deadline:
+                        raise HostCheckError("Xcode archive upload exceeded wall-clock deadline")
+                    if not chunk:
+                        raise HostCheckError(
+                            f"Upload truncated after {received} of {declared_len} bytes"
+                        )
+                    sink.write(chunk)
+                    received += len(chunk)
+                sink.flush()
+                os.fsync(sink.fileno())
 
             if time.monotonic() >= deadline:
                 raise HostCheckError("Xcode archive upload exceeded wall-clock deadline")
             self._body_consumed = True
-            if self.server._shutdown_signaled or self.server.manager.stop_event.is_set():
+            if self._stopping():
                 raise HostCheckError("Upload cancelled during server shutdown")
             slot_owned = False
             lock_to_pass = stage_lock_fd
@@ -2253,9 +1930,9 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                         with contextlib.suppress(OSError):
                             shutil.rmtree(stage_dir)
                     finally:
-                        release_stage_lock(stage_lock_fd)
+                        unlock_and_close(stage_lock_fd)
                 elif stage_lock_fd is not None:
-                    release_stage_lock(stage_lock_fd)
+                    unlock_and_close(stage_lock_fd)
             finally:
                 with contextlib.suppress(OSError):
                     self.connection.settimeout(previous_timeout)
@@ -2263,17 +1940,12 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                     self.server.unregister_active_upload()
 
     def _is_websocket_upgrade(self) -> bool:
-        if self.command != "GET" or self.request_version != "HTTP/1.1":
-            return False
-        upgrade_tokens: set[str] = set()
-        for raw in _get_all_headers(self.headers, "Upgrade"):
-            for part in raw.split(","):
-                tok = part.strip().lower()
-                if tok:
-                    upgrade_tokens.add(tok)
-        if "websocket" not in upgrade_tokens:
-            return False
-        return "upgrade" in _connection_nominated_headers(self.headers)
+        return (
+            self.command == "GET"
+            and self.request_version == "HTTP/1.1"
+            and "websocket" in _header_tokens(_get_all_headers(self.headers, "Upgrade"))
+            and "upgrade" in _connection_nominated_headers(self.headers)
+        )
 
     def _drain_rfile_buffered(self) -> bytes:
         """Drain ALL bytes already buffered in ``self.rfile`` in one bounded read1() call."""
@@ -2293,363 +1965,130 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
         """Non-blocking bidirectional WebSocket TCP relay with backpressure and shutdown wakeup."""
         client_sock.setblocking(False)
         upstream_sock.setblocking(False)
-        to_upstream = bytearray(initial_to_upstream)
-        to_client = bytearray()
-        client_eof = False
-        upstream_eof = False
-        client_wr_closed = False
-        upstream_wr_closed = False
-        up_write_since: float | None = time.monotonic() if to_upstream else None
-        cl_write_since: float | None = None
+        up = _TunnelFlow(client_sock, upstream_sock, initial_to_upstream)
+        down = _TunnelFlow(upstream_sock, client_sock)
+        sides = ((client_sock, up, down), (upstream_sock, down, up))
         last_activity = time.monotonic()
 
-        selector = selectors.DefaultSelector()
-        shutdown_fd = self.server.open_shutdown_watch_fd()
-        if shutdown_fd < 0:
-            with contextlib.suppress(Exception):
-                selector.close()
-            return
-        try:
-            selector.register(shutdown_fd, selectors.EVENT_READ, data="shutdown")
+        with selectors.DefaultSelector() as selector:
+            shutdown_fd = self.server.open_shutdown_watch_fd()
+            if shutdown_fd < 0:
+                return
+            try:
+                selector.register(shutdown_fd, selectors.EVENT_READ)
+                while not self._stopping():
+                    now = time.monotonic()
+                    waits = [_WS_IDLE_TIMEOUT_SECONDS - (now - last_activity)]
+                    waits += [
+                        _WS_WRITE_STALL_SECONDS - (now - flow.waiting_since)
+                        for flow in (up, down)
+                        if flow.waiting_since is not None
+                    ]
+                    if min(waits) < 0:
+                        return
+                    up.pass_on_end()
+                    down.pass_on_end()
+                    if up.closed and down.closed:
+                        return
 
-            while True:
-                now = time.monotonic()
-                if self.server._shutdown_signaled or self.server.manager.stop_event.is_set():
-                    break
-                if now - last_activity > _WS_IDLE_TIMEOUT_SECONDS:
-                    break
-                if up_write_since is not None and (now - up_write_since) > _WS_WRITE_STALL_SECONDS:
-                    break
-                if cl_write_since is not None and (now - cl_write_since) > _WS_WRITE_STALL_SECONDS:
-                    break
-
-                # Propagate half-close cleanly once buffered bytes flush.
-                if client_eof and not to_upstream and not upstream_wr_closed:
-                    with contextlib.suppress(OSError):
-                        upstream_sock.shutdown(socket.SHUT_WR)
-                    upstream_wr_closed = True
-                if upstream_eof and not to_client and not client_wr_closed:
-                    with contextlib.suppress(OSError):
-                        client_sock.shutdown(socket.SHUT_WR)
-                    client_wr_closed = True
-                if upstream_wr_closed and client_wr_closed:
-                    break
-
-                cl_mask = 0
-                if not client_eof and len(to_upstream) < _WS_MAX_BUFFER_BYTES:
-                    cl_mask |= selectors.EVENT_READ
-                if to_client and not client_wr_closed:
-                    cl_mask |= selectors.EVENT_WRITE
-
-                up_mask = 0
-                if not upstream_eof and len(to_client) < _WS_MAX_BUFFER_BYTES:
-                    up_mask |= selectors.EVENT_READ
-                if to_upstream and not upstream_wr_closed:
-                    up_mask |= selectors.EVENT_WRITE
-
-                if cl_mask == 0 and up_mask == 0:
-                    break
-
-                for sock, mask, tag in (
-                    (client_sock, cl_mask, "client"),
-                    (upstream_sock, up_mask, "upstream"),
-                ):
-                    try:
-                        existing = selector.get_key(sock)
-                    except KeyError:
-                        existing = None
-                    if mask == 0:
-                        if existing is not None:
+                    watching = False
+                    for sock, incoming, outgoing in sides:
+                        mask = selectors.EVENT_READ if incoming.can_read() else 0
+                        if outgoing.pending:
+                            mask |= selectors.EVENT_WRITE
+                        registered = selector.get_map().get(sock)
+                        if registered is None:
+                            if mask:
+                                selector.register(sock, mask, (incoming, outgoing))
+                        elif not mask:
                             selector.unregister(sock)
-                    elif existing is None:
-                        selector.register(sock, mask, data=tag)
-                    elif existing.events != mask:
-                        selector.modify(sock, mask, data=tag)
+                        elif registered.events != mask:
+                            selector.modify(sock, mask, (incoming, outgoing))
+                        watching = watching or mask != 0
+                    if not watching:
+                        return
 
-                wait_s = min(
-                    5.0,
-                    max(0.05, _WS_IDLE_TIMEOUT_SECONDS - (now - last_activity)),
-                )
-                if up_write_since is not None:
-                    wait_s = min(
-                        wait_s, max(0.05, _WS_WRITE_STALL_SECONDS - (now - up_write_since))
-                    )
-                if cl_write_since is not None:
-                    wait_s = min(
-                        wait_s, max(0.05, _WS_WRITE_STALL_SECONDS - (now - cl_write_since))
-                    )
+                    for key, mask in selector.select(timeout=max(0.05, min(5.0, *waits))):
+                        if key.data is None:
+                            return
+                        incoming, outgoing = key.data
+                        if mask & selectors.EVENT_READ and incoming.read():
+                            last_activity = time.monotonic()
+                        if mask & selectors.EVENT_WRITE and outgoing.write():
+                            last_activity = time.monotonic()
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(shutdown_fd)
 
-                events = selector.select(timeout=wait_s)
-                if not events:
-                    continue
-
-                abort = False
-                for key, mask in events:
-                    if key.data == "shutdown":
-                        abort = True
-                        break
-                    if key.data == "client":
-                        if mask & selectors.EVENT_READ:
-                            try:
-                                chunk = client_sock.recv(_PROXY_STREAM_CHUNK_BYTES)
-                            except BlockingIOError:
-                                chunk = None
-                            except OSError:
-                                client_eof = True
-                                chunk = None
-                            if chunk == b"":
-                                client_eof = True
-                            elif chunk:
-                                to_upstream.extend(chunk)
-                                last_activity = time.monotonic()
-                                if up_write_since is None:
-                                    up_write_since = last_activity
-                        if mask & selectors.EVENT_WRITE and to_client:
-                            try:
-                                sent = client_sock.send(to_client)
-                            except BlockingIOError:
-                                sent = 0
-                            except OSError:
-                                abort = True
-                                break
-                            if sent > 0:
-                                del to_client[:sent]
-                                last_activity = time.monotonic()
-                                cl_write_since = last_activity if to_client else None
-                    elif key.data == "upstream":
-                        if mask & selectors.EVENT_READ:
-                            try:
-                                chunk = upstream_sock.recv(_PROXY_STREAM_CHUNK_BYTES)
-                            except BlockingIOError:
-                                chunk = None
-                            except OSError:
-                                upstream_eof = True
-                                chunk = None
-                            if chunk == b"":
-                                upstream_eof = True
-                            elif chunk:
-                                to_client.extend(chunk)
-                                last_activity = time.monotonic()
-                                if cl_write_since is None:
-                                    cl_write_since = last_activity
-                        if mask & selectors.EVENT_WRITE and to_upstream:
-                            try:
-                                sent = upstream_sock.send(to_upstream)
-                            except BlockingIOError:
-                                sent = 0
-                            except OSError:
-                                abort = True
-                                break
-                            if sent > 0:
-                                del to_upstream[:sent]
-                                last_activity = time.monotonic()
-                                up_write_since = last_activity if to_upstream else None
-                if abort:
-                    break
-        finally:
-            with contextlib.suppress(Exception):
-                selector.close()
-            with contextlib.suppress(OSError):
-                os.close(shutdown_fd)
-
-    def _proxy_websocket(
-        self,
-        parsed: urllib.parse.SplitResult,
-        *,
-        strip_sim_prefix: bool,
-    ) -> None:
-        raw_subpath = (parsed.path[len("/sim") :] or "/") if strip_sim_prefix else parsed.path
+    def _proxy_target(self, parsed: urllib.parse.SplitResult, what: str) -> str | None:
+        """Return the path and query to ask the simulator for, or refuse and return None."""
+        subpath = parsed.path.removeprefix("/sim") or "/"
         if (
-            not _is_printable_ascii(raw_subpath)
-            or (parsed.query and not _is_printable_ascii(parsed.query))
-            or _has_unsafe_path_traversal(raw_subpath)
+            not _is_printable_ascii(subpath)
+            or not _is_printable_ascii(parsed.query)
+            or _has_unsafe_path_traversal(subpath)
         ):
-            self._send_json(400, {"ok": False, "error": "Invalid WebSocket proxy path or query"})
+            self._refuse(400, f"Invalid {what} proxy path or query")
+            return None
+        return f"{subpath}?{parsed.query}" if parsed.query else subpath
+
+    def _proxy_websocket(self, parsed: urllib.parse.SplitResult) -> None:
+        target = self._proxy_target(parsed, "WebSocket")
+        if target is None:
             return
-
         ws_keys = _get_all_headers(self.headers, "Sec-WebSocket-Key")
-        ws_vers = _get_all_headers(self.headers, "Sec-WebSocket-Version")
-        if (
-            len(ws_keys) != 1
-            or len(ws_vers) != 1
-            or not _WS_KEY_RE.match(ws_keys[0].strip())
-            or ws_vers[0].strip() != "13"
-        ):
-            self._send_json(400, {"ok": False, "error": "Invalid WebSocket upgrade headers"})
+        ws_vers = [raw.strip() for raw in _get_all_headers(self.headers, "Sec-WebSocket-Version")]
+        if len(ws_keys) != 1 or ws_vers != ["13"] or not _WS_KEY_RE.match(ws_keys[0].strip()):
+            self._refuse(400, "Invalid WebSocket upgrade headers")
             return
         ws_key = ws_keys[0].strip()
-
-        target = f"{raw_subpath}?{parsed.query}" if parsed.query else raw_subpath
+        upstream = ("127.0.0.1", self.server.config.upstream_port)
         req_lines = [
             f"GET {target} HTTP/1.1",
-            f"Host: 127.0.0.1:{self.server.config.upstream_port}",
+            f"Host: {upstream[0]}:{upstream[1]}",
             "Upgrade: websocket",
             "Connection: Upgrade",
             f"Sec-WebSocket-Key: {ws_key}",
             "Sec-WebSocket-Version: 13",
         ]
-        for opt_hdr in ("Sec-WebSocket-Protocol", "Sec-WebSocket-Extensions"):
-            for raw_val in _get_all_headers(self.headers, opt_hdr):
-                cleaned = raw_val.strip()
-                if not cleaned:
-                    continue
-                if not _is_printable_ascii(cleaned, allow_space=True):
-                    self._send_json(400, {"ok": False, "error": f"Invalid {opt_hdr} header"})
+        for name in ("Sec-WebSocket-Protocol", "Sec-WebSocket-Extensions"):
+            for raw in _get_all_headers(self.headers, name):
+                value = raw.strip()
+                if not _is_printable_ascii(value, allow_space=True):
+                    self._refuse(400, f"Invalid {name} header")
                     return
-                req_lines.append(f"{opt_hdr}: {cleaned}")
-        handshake_req = ("\r\n".join(req_lines) + "\r\n\r\n").encode("ascii")
-
-        expected_accept = base64.b64encode(
-            hashlib.sha1((ws_key + _WS_GUID).encode("ascii"), usedforsecurity=False).digest()
-        ).decode("ascii")
+                if value:
+                    req_lines.append(f"{name}: {value}")
 
         if not self.server._ws_semaphore.acquire(blocking=False):
-            self._send_json(
-                503,
-                {"ok": False, "error": "Too many concurrent WebSocket simulator connections"},
-            )
+            self._refuse(503, "Too many concurrent WebSocket simulator connections")
             return
-
         upstream_sock: socket.socket | None = None
         upgraded = False
         try:
             deadline = time.monotonic() + _PROXY_TIMEOUT_SECONDS
-            upstream_sock = socket.create_connection(
-                ("127.0.0.1", self.server.config.upstream_port),
-                timeout=_PROXY_TIMEOUT_SECONDS,
-            )
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                raise TimeoutError("Upstream WebSocket handshake exceeded deadline")
-            upstream_sock.settimeout(rem)
-            upstream_sock.sendall(handshake_req)
-
-            buf = bytearray()
-            while b"\r\n\r\n" not in buf:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    raise TimeoutError("Upstream WebSocket handshake exceeded deadline")
-                if len(buf) >= _WS_MAX_HANDSHAKE_BYTES + 4:
-                    self._send_json(
-                        502, {"ok": False, "error": "Upstream WebSocket header too large"}
-                    )
-                    return
-                upstream_sock.settimeout(rem)
-                chunk = upstream_sock.recv(min(4096, (_WS_MAX_HANDSHAKE_BYTES + 4) - len(buf)))
-                if not chunk:
-                    self._send_json(
-                        502,
-                        {"ok": False, "error": "Upstream closed during WebSocket handshake"},
-                    )
-                    return
-                buf.extend(chunk)
-
-            head_end = buf.index(b"\r\n\r\n")
-            if head_end > _WS_MAX_HANDSHAKE_BYTES:
-                self._send_json(502, {"ok": False, "error": "Upstream WebSocket header too large"})
-                return
-            head_bytes = bytes(buf[:head_end])
-            leftover = bytes(buf[head_end + 4 :])
-            head_lines = head_bytes.decode("iso-8859-1", errors="replace").split("\r\n")
-            status_line = head_lines[0] if head_lines else ""
-            status_parts = status_line.split(" ", 2)
-            if (
-                len(status_parts) < 2
-                or status_parts[0] != "HTTP/1.1"
-                or status_parts[1] != "101"
-                or not _is_printable_ascii(status_line, allow_space=True)
-            ):
-                safe_status = "".join(
-                    ch if _is_printable_ascii(ch, allow_space=True) else "?"
-                    for ch in status_line[:80]
-                )
-                self._send_json(
-                    502,
-                    {"ok": False, "error": f"Upstream rejected WebSocket upgrade ({safe_status})"},
-                )
-                return
-
-            parsed_hdrs: dict[str, list[str]] = {}
-            safe_resp_lines = [status_line]
-            for line in head_lines[1:]:
-                if ":" not in line or not _is_printable_ascii(line, allow_space=True):
-                    self._send_json(
-                        502, {"ok": False, "error": "Malformed upstream WebSocket header"}
-                    )
-                    return
-                raw_name, raw_val = line.split(":", 1)
-                h_name = raw_name.strip().lower()
-                if not h_name or not _HEADER_NAME_RE.match(h_name):
-                    self._send_json(
-                        502, {"ok": False, "error": "Malformed upstream WebSocket header name"}
-                    )
-                    return
-                if h_name in _WS_FORBIDDEN_RESP_HEADERS:
-                    self._send_json(
-                        502,
-                        {
-                            "ok": False,
-                            "error": "Upstream returned forbidden framing header on 101 response",
-                        },
-                    )
-                    return
-                h_val = raw_val.strip()
-                parsed_hdrs.setdefault(h_name, []).append(h_val)
-                if h_name in _WS_ALLOWLIST_RESP_HEADERS:
-                    safe_resp_lines.append(f"{raw_name.strip()}: {h_val}")
-
-            up_upgrade = {
-                tok.strip().lower()
-                for v in parsed_hdrs.get("upgrade", [])
-                for tok in v.split(",")
-                if tok.strip()
-            }
-            up_conn = {
-                tok.strip().lower()
-                for v in parsed_hdrs.get("connection", [])
-                for tok in v.split(",")
-                if tok.strip()
-            }
-            up_accept = parsed_hdrs.get("sec-websocket-accept", [])
-            if (
-                "websocket" not in up_upgrade
-                or "upgrade" not in up_conn
-                or len(up_accept) != 1
-                or not hmac.compare_digest(up_accept[0], expected_accept)
-            ):
-                self._send_json(
-                    502,
-                    {"ok": False, "error": "Upstream returned invalid RFC 6455 handshake response"},
-                )
-                return
+            upstream_sock = socket.create_connection(upstream, timeout=_PROXY_TIMEOUT_SECONDS)
+            _limit_handshake(upstream_sock, deadline)
+            upstream_sock.sendall(("\r\n".join(req_lines) + "\r\n\r\n").encode("ascii"))
+            head, leftover = _read_ws_handshake(upstream_sock, deadline)
+            answer = _checked_ws_answer(head, ws_key)
 
             self.close_connection = True
             upgraded = True
-            self.wfile.write(("\r\n".join(safe_resp_lines) + "\r\n\r\n").encode("ascii"))
-            if leftover:
-                self.wfile.write(leftover)
+            self.wfile.write(answer + leftover)
             self.wfile.flush()
-
-            client_sock = self.connection
-            client_sock.setblocking(False)
-            buffered_client = self._drain_rfile_buffered()
+            self.connection.setblocking(False)
             self._run_ws_relay(
-                client_sock,
-                upstream_sock,
-                initial_to_upstream=buffered_client,
+                self.connection, upstream_sock, initial_to_upstream=self._drain_rfile_buffered()
             )
-        except (OSError, TimeoutError) as exc:
+        except _BadHandshake as exc:
+            self._refuse(502, str(exc))
+        except OSError as exc:
             if not upgraded:
-                self._send_json(
+                self._refuse(
                     503,
-                    {
-                        "ok": False,
-                        "error": (
-                            "Simulator WebSocket upstream is not reachable on "
-                            f"127.0.0.1:{self.server.config.upstream_port}"
-                        ),
-                        "detail": str(exc),
-                    },
+                    f"Simulator WebSocket upstream is not reachable on {upstream[0]}:{upstream[1]}",
+                    detail=str(exc),
                 )
         finally:
             if upstream_sock is not None:
@@ -2657,119 +2096,78 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                     upstream_sock.close()
             self.server._ws_semaphore.release()
 
-    def _proxy_to_upstream(
-        self,
-        parsed: urllib.parse.SplitResult,
-        *,
-        strip_sim_prefix: bool = True,
-    ) -> None:
-        raw_subpath = (parsed.path[len("/sim") :] or "/") if strip_sim_prefix else parsed.path
-        if (
-            not _is_printable_ascii(raw_subpath)
-            or (parsed.query and not _is_printable_ascii(parsed.query))
-            or _has_unsafe_path_traversal(raw_subpath)
-        ):
-            self._send_json(400, {"ok": False, "error": "Invalid simulator proxy path or query"})
+    def _proxy_to_upstream(self, parsed: urllib.parse.SplitResult) -> None:
+        target = self._proxy_target(parsed, "simulator")
+        if target is None:
             return
-        target = f"{raw_subpath}?{parsed.query}" if parsed.query else raw_subpath
-
         req_body: bytes | None = None
         if self.command in {"POST", "PUT", "DELETE", "PATCH"}:
             try:
-                req_body = self._read_exact_body(max_bytes=_MAX_PROXY_REQ_BYTES, required=False)
+                req_body = self._read_exact_body(max_bytes=_MAX_PROXY_REQ_BYTES)
             except SimboxError as exc:
-                self._send_json(400, {"ok": False, "error": exc.message})
+                self._refuse(400, exc.message)
                 return
 
-        nominated_req = _connection_nominated_headers(self.headers)
-        strip_req = _STRIP_UPSTREAM_REQ_HEADERS | nominated_req
-        fwd_headers: dict[str, str] = {}
-        for k, v in self.headers.items():
-            if k.lower() in strip_req:
-                continue
-            fwd_headers[k] = v
-        fwd_headers["Host"] = f"127.0.0.1:{self.server.config.upstream_port}"
+        port = self.server.config.upstream_port
+        strip_req = _STRIP_UPSTREAM_REQ_HEADERS | _connection_nominated_headers(self.headers)
+        fwd_headers = {k: v for k, v in self.headers.items() if k.lower() not in strip_req}
+        fwd_headers["Host"] = f"127.0.0.1:{port}"
 
-        conn = http.client.HTTPConnection(
-            "127.0.0.1",
-            self.server.config.upstream_port,
-            timeout=_PROXY_TIMEOUT_SECONDS,
-        )
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=_PROXY_TIMEOUT_SECONDS)
         headers_sent = False
         try:
             conn.request(self.command, target, body=req_body, headers=fwd_headers)
             resp = conn.getresponse()
 
-            nominated_resp = _connection_nominated_headers(resp.headers)
-            strip_resp = _STRIP_UPSTREAM_RESP_HEADERS | nominated_resp
-            declared_resp_len = _parse_proxy_upstream_content_length(resp)
-            must_close = self._must_close_connection() or declared_resp_len is None
-
+            strip_resp = _STRIP_UPSTREAM_RESP_HEADERS | _connection_nominated_headers(resp.headers)
+            length = _parse_proxy_upstream_content_length(resp)
             # Prepare all forwarded headers BEFORE emitting any response bytes on the wire.
             out_headers: list[tuple[str, str]] = []
             for k, v in resp.getheaders():
-                kl = k.lower()
-                if kl in strip_resp or kl == "content-length":
+                name = k.lower()
+                if name in strip_resp or name == "content-length":
                     continue
-                if kl == "content-security-policy":
+                if name == "content-security-policy":
                     out_headers.append(("Content-Security-Policy", _rewrite_upstream_csp(v)))
-                    continue
-                if kl == "location":
-                    rewritten = _rewrite_upstream_location(v, self.server.config.upstream_port)
-                    if rewritten is not None:
-                        out_headers.append(("Location", rewritten))
-                    continue
-                out_headers.append((k, v))
-            if declared_resp_len is not None:
-                out_headers.append(("Content-Length", str(declared_resp_len)))
-
-            if must_close:
-                self.close_connection = True
+                elif name == "location":
+                    location = _rewrite_upstream_location(v, port)
+                    if location is not None:
+                        out_headers.append(("Location", location))
+                else:
+                    out_headers.append((k, v))
+            if length is not None:
+                out_headers.append(("Content-Length", str(length)))
 
             headers_sent = True
-            self.send_response(resp.status, resp.reason)
-            self._send_security_headers()
-            for k, v in out_headers:
-                self.send_header(k, v)
-            if must_close:
-                self.send_header("Connection", "close")
-            self.end_headers()
-
-            if self.command != "HEAD":
-                if declared_resp_len is not None:
-                    sent = 0
-                    while sent < declared_resp_len:
-                        chunk = resp.read(min(64 * 1024, declared_resp_len - sent))
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-                        self.wfile.flush()
-                        sent += len(chunk)
-                    if sent != declared_resp_len:
-                        self.close_connection = True
-                else:
-                    # Stream live chunked/SSE/MJPEG responses immediately via read1().
-                    while True:
-                        chunk = resp.read1(_PROXY_STREAM_CHUNK_BYTES)
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-                        self.wfile.flush()
-        except (http.client.HTTPException, OSError, TimeoutError) as exc:
+            self._respond(
+                resp.status, out_headers, reason=resp.reason, close_delimited=length is None
+            )
+            if self.command == "HEAD":
+                return
+            sent = 0
+            while length is None or sent < length:
+                # read1() passes on live chunked/SSE/MJPEG data at once.
+                chunk = (
+                    resp.read1(_PROXY_STREAM_CHUNK_BYTES)
+                    if length is None
+                    else resp.read(min(64 * 1024, length - sent))
+                )
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+                sent += len(chunk)
+            if length is not None and sent != length:
+                self.close_connection = True
+        except (http.client.HTTPException, OSError) as exc:
             if headers_sent:
                 self.close_connection = True
                 return
-            self._send_json(
+            self._refuse(
                 503,
-                {
-                    "ok": False,
-                    "error": (
-                        "Simulator stream server is not reachable on "
-                        f"127.0.0.1:{self.server.config.upstream_port}"
-                    ),
-                    "detail": str(exc),
-                    "hint": "Boot a simulator device first from the console or CLI.",
-                },
+                f"Simulator stream server is not reachable on 127.0.0.1:{port}",
+                detail=str(exc),
+                hint="Boot a simulator device first from the console or CLI.",
             )
         finally:
             with contextlib.suppress(Exception):

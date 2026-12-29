@@ -1054,7 +1054,7 @@ def test_review_fixes_security_numerics_fuse_and_parsers(
         def open(self, *_a: object, **_kw: object) -> object:
             raise ValueError("malformed redirect header")
 
-    monkeypatch.setattr("simbox.native.installer._build_url_opener", lambda _hosts: BadOpener())
+    monkeypatch.setattr("simbox.core.net.build_url_opener", lambda _hosts: BadOpener())
     with pytest.raises(EngineInstallError, match="malformed redirect header"):
         _fetch_x86sim_releases(timeout=5.0)
     with pytest.raises(EngineInstallError, match="malformed redirect header"):
@@ -1090,7 +1090,7 @@ def test_review_fixes_security_numerics_fuse_and_parsers(
 
     x86_dest = tmp_path / "x86sim-trunc.txt"
     monkeypatch.setattr(
-        "simbox.native.installer._build_url_opener",
+        "simbox.core.net.build_url_opener",
         lambda _hosts: _X86SimOpener(b"short", {"Content-Length": "64"}),
     )
     with pytest.raises(EngineInstallError, match="truncated"):
@@ -1103,7 +1103,7 @@ def test_review_fixes_security_numerics_fuse_and_parsers(
     assert not x86_dest.exists()
 
     monkeypatch.setattr(
-        "simbox.native.installer._build_url_opener",
+        "simbox.core.net.build_url_opener",
         lambda _hosts: _X86SimOpener(b'[{"tag_name": "v0.12.6"}]', {"Content-Length": "bogus"}),
     )
     with pytest.raises(EngineInstallError, match="Invalid Content-Length"):
@@ -1321,6 +1321,22 @@ def test_install_x86sim_upgrade_rollback_and_backup_preservation(
     assert (paths.x86sim_current_link / "x86sim.AppImage").read_bytes() == payload_v1
     assert get_x86sim_status(paths).tag == "v0.12.6"
 
+    # Interrupt after the manifest is saved: the link and the manifest must still agree, even
+    # when the saved manifest is damaged.
+    manifest_v1 = paths.x86sim_manifest_file.read_bytes() + b"damaged"
+    paths.x86sim_manifest_file.write_bytes(manifest_v1)
+
+    def interrupt_result(**_kw: object) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as mp:
+        mp.setattr("simbox.native.installer.X86SimInstallStatus", interrupt_result)
+        with pytest.raises(KeyboardInterrupt):
+            install_x86sim(paths, tag="v0.12.7")
+    assert (paths.x86sim_current_link / "x86sim.AppImage").read_bytes() == payload_v1
+    assert paths.x86sim_manifest_file.read_bytes() == manifest_v1
+    paths.x86sim_manifest_file.write_bytes(manifest_v1.removesuffix(b"damaged"))
+
     def fail_top_manifest(path: Path, data: object) -> None:
         if path == paths.x86sim_manifest_file:
             raise OSError("simulated ENOSPC")
@@ -1358,7 +1374,7 @@ def test_doctor_native_ios_installed_and_cli_full_dispatch(
 
     # get_x86sim_status OSError -> Severity.WARN (does not crash doctor).
     monkeypatch.setattr(
-        "simbox.native.get_x86sim_status",
+        "simbox.native.installer.get_x86sim_status",
         lambda _p: (_ for _ in ()).throw(OSError("permission denied")),
     )
     chk_err = _check_native_ios(paths, (), udmabuf_ok=False)
@@ -1370,7 +1386,7 @@ def test_doctor_native_ios_installed_and_cli_full_dispatch(
     fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
     fake_bin.chmod(0o755)
     monkeypatch.setattr(
-        "simbox.native.get_x86sim_status",
+        "simbox.native.installer.get_x86sim_status",
         lambda _p: X86SimInstallStatus(
             installed=True,
             binary_path=fake_bin,
@@ -1380,7 +1396,7 @@ def test_doctor_native_ios_installed_and_cli_full_dispatch(
         ),
     )
     monkeypatch.setattr(
-        "simbox.native.probe_x86sim_readiness",
+        "simbox.native.parsers.probe_x86sim_readiness",
         lambda **_kw: X86SimReadiness(
             binary_path=fake_bin,
             ready=True,
@@ -1408,7 +1424,7 @@ def test_doctor_native_ios_installed_and_cli_full_dispatch(
 
     # Explicit live probe -> Severity.WARN when prerequisites ready=True but can_boot_now=False!
     monkeypatch.setattr(
-        "simbox.native.probe_x86sim_readiness",
+        "simbox.native.parsers.probe_x86sim_readiness",
         lambda **_kw: X86SimReadiness(
             binary_path=fake_bin,
             ready=True,
@@ -1730,16 +1746,16 @@ def test_coderabbit_major_and_minor_x86sim_regressions(
         "simbox.native.installer", fromlist=["atomic_write_json"]
     ).atomic_write_json
     real_swap = __import__(
-        "simbox.native.installer", fromlist=["_atomic_swap_symlink"]
-    )._atomic_swap_symlink
+        "simbox.core.dirswap", fromlist=["atomic_update_symlink"]
+    ).atomic_update_symlink
     swap_calls = 0
 
-    def swap_fail_on_rollback(link_path: Path, target: Path) -> None:
+    def swap_fail_on_rollback(link_path: Path, target: Path, **kwargs: type) -> None:
         nonlocal swap_calls
         swap_calls += 1
         if swap_calls == 2:
             raise EngineInstallError("simulated rollback symlink EIO")
-        real_swap(link_path, target)
+        real_swap(link_path, target, **kwargs)
 
     def fail_top_manifest(path: Path, data: object) -> None:
         if path == rel_paths.x86sim_manifest_file:
@@ -1748,7 +1764,7 @@ def test_coderabbit_major_and_minor_x86sim_regressions(
 
     with monkeypatch.context() as mp:
         mp.setattr("simbox.native.installer.atomic_write_json", fail_top_manifest)
-        mp.setattr("simbox.native.installer._atomic_swap_symlink", swap_fail_on_rollback)
+        mp.setattr("simbox.core.dirswap.atomic_update_symlink", swap_fail_on_rollback)
         with pytest.raises(EngineInstallError, match="active link still points to"):
             install_x86sim(rel_paths, tag="v0.12.7")
     # Release C is still intact because `current` still points to it!
@@ -4081,7 +4097,7 @@ def test_install_x86sim_resumes_persistent_download_across_retries(
             return appimage_responses.pop(0)
 
     monkeypatch.setattr("simbox.native.installer._fetch_x86sim_releases", lambda **_kw: releases)
-    monkeypatch.setattr("simbox.native.installer._build_url_opener", lambda _hosts: _Opener())
+    monkeypatch.setattr("simbox.core.net.build_url_opener", lambda _hosts: _Opener())
 
     paths = SimboxPaths(tmp_path / "simbox-home")
     with pytest.raises(EngineInstallError, match="truncated"):

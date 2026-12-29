@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -11,6 +12,7 @@ import signal
 import subprocess
 import sys
 import time
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -377,6 +379,7 @@ def _broken() -> list[tuple[bytes, str]]:
         (good + fact, "after the end"),
         (b"".join(lines[1:]), "out of place"),
         (good.replace(sample, b"", 1), "sensor readings are missing"),
+        (good.replace(b'"t": 0,', b'"t": 1,'), "earliest reading"),
         (good.replace(fact, b"", 1), "records are missing"),
         (good.replace(fact, fact + fact, 1), "repeated"),
         (good.replace(sample, sample + fact, 1), "out of place"),
@@ -484,17 +487,293 @@ def phone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return folder
 
 
-def test_automatic_run_saves_its_own_recording(phone: Path, tmp_path: Path) -> None:
-    (phone / "template").write_bytes(_encode(_lines(id="TOKEN")))
+def test_automatic_run_saves_its_own_recording(
+    phone: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    facts = {"accent_names": "same file", "database_round_trip": "ok"}
+    (phone / "template").write_bytes(_encode(_lines(id="TOKEN", facts=facts)))
     (phone / "running").touch()
     output = tmp_path / "phone.jsonl"
-    assert main(["run", str(output), "--serial", "phone-1"]) == 0
+    assert main(["run", str(output), "--serial", "phone-1", "--json"]) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    run_id = receipt["run_id"]
+    assert run_id == (phone / "left").read_text().strip()
     assert output.read_bytes() == (phone / "auto.jsonl").read_bytes()
+    assert receipt["sha256"] == hashlib.sha256(output.read_bytes()).hexdigest()
     log = (phone / "log").read_text().splitlines()
     assert "input keyevent KEYCODE_HOME" in log[4]
     assert all("--user 0" in line for line in log if "am start" in line or "run-as" in line)
     assert all(line.startswith("-s phone-1 ") for line in log)
     assert not list(tmp_path.glob(".parity-*"))
+    verify = ["verify-save", str(output), "--platform", "android", "--source", "phone"]
+    verify += ["--build", "a" * 64, "--run-id", run_id, "--sha256", receipt["sha256"]]
+    assert main(verify) == 0
+    assert "digest matched" in capsys.readouterr().out
+
+    output.write_bytes(output.read_bytes().replace(b"Test phone", b"Other phone"))
+    assert main([*verify, "--json"]) == 1
+    changed = json.loads(capsys.readouterr().out)
+    assert changed["save"]["status"] == "passed"
+    assert changed["reason"] == "digest_mismatch"
+
+
+@pytest.mark.parametrize(
+    ("change", "code", "reason"),
+    [
+        ("none", 0, "save_verified"),
+        ("no_id", 2, "invalid_or_missing_context"),
+        ("old", 1, "recording_mismatch"),
+        ("wrong_build", 1, "build_mismatch"),
+        ("missing", 2, "database_round_trip_missing"),
+        ("failed", 1, "file_round_trip_failed"),
+        ("cut", 2, "invalid_recording"),
+    ],
+)
+def test_verify_save_requires_this_runs_storage_results(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], change: str, code: int, reason: str
+) -> None:
+    facts = {"accent_names": "same file"}
+    if change != "missing":
+        facts["database_round_trip"] = "ok"
+    if change == "failed":
+        facts["file_round_trip"] = "failed: private diagnostic"
+    lines = _lines(platform="ios", facts=facts, events=[], motion=[])
+    path = tmp_path / "private.jsonl"
+    path.write_bytes(_encode(lines[:-1] if change == "cut" else lines))
+    args = ["verify-save", str(path), "--json", "--platform", "ios", "--source", "phone"]
+    args += ["--build", ("b" if change == "wrong_build" else "a") * 64]
+    if change != "no_id":
+        args += ["--run-id", ("2" if change == "old" else "1") * 32]
+    assert main(args) == code
+    output = capsys.readouterr()
+    assert not output.err and "private" not in output.out
+    report = json.loads(output.out)
+    assert report["status"] == ("passed", "failed", "inconclusive")[code]
+    assert report["reason"] == reason
+
+
+def test_verify_still_requires_fresh_sensor_evidence_beyond_a_save(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    facts = {"accent_names": "same file", "database_round_trip": "ok"}
+    path = _save(tmp_path, "phone", platform="ios", facts=facts, motion=[])
+    args = ["verify-still", path, "--json", "--platform", "ios", "--source", "phone"]
+    args += ["--build", "a" * 64, "--run-id", "1" * 32]
+    assert main(args) == 2
+    missing = json.loads(capsys.readouterr().out)
+    assert missing["save"]["status"] == "passed"
+    assert missing["sensors"]["gyroscope"]["status"] == "inconclusive"
+
+    android = _save(tmp_path, "simulator", facts=facts)
+    pair = ["still-report", "--json", "--android", android, "simulator", "a" * 64, "2" * 32]
+    pair += ["--ios", path, "phone", "a" * 64, "1" * 32]
+    for gravity, speed, exit_code in [(1, 0.2, 1), (0.95, 0, 0), (1.05, 0.1, 0)]:
+        samples = _still(count=53, gravity=-gravity, noise=0, steady=speed, turning=0)
+        samples[1]["v"][0], samples[3]["v"][0] = -0.001, 0.001
+        _save(tmp_path, "phone", platform="ios", facts=facts, motion=_step("still", samples, "g"))
+        assert main(args) == exit_code
+        tracks = json.loads(capsys.readouterr().out)["sensors"]
+        assert tracks["accelerometer"]["average"] == pytest.approx(gravity * 9.80665)
+        assert tracks["gyroscope"]["status"] == ("failed" if exit_code else "passed")
+        assert main(pair) == exit_code
+        report = json.loads(capsys.readouterr().out)
+        assert report["platforms"]["ios"]["sensors"] == tracks
+        assert report["first_difference"] == (
+            {"checkpoint": "gyroscope", "android": "passed", "ios": "failed"} if exit_code else None
+        )
+
+    for source, platform, count in [("simulator", "android", 41), ("phone", "ios", 49)]:
+        samples = _still(count=51, steady=0.2 if platform == "ios" else 0)
+        acceleration = samples[::2]
+        for sample in acceleration[count:]:
+            sample["t"] = acceleration[count - 1]["t"]
+        motion = _step("still", samples, "g" if platform == "ios" else "m/s2")
+        _save(tmp_path, source, platform=platform, facts=facts, motion=motion)
+    assert main(pair) == 1
+    assert json.loads(capsys.readouterr().out)["first_difference"] == {
+        "checkpoint": "gyroscope",
+        "android": "passed",
+        "ios": "failed",
+    }
+
+    # Each direction has length 499. Put the rounding remainder in the last
+    # reading so the mean vector has exactly the requested magnitude.
+    for speed, direction, exit_code in [
+        (0.1, (15, 330, 374), 0),
+        (math.nextafter(0.1, math.inf), (78, 321, 374), 1),
+    ]:
+        samples = _still(count=499, gravity=-1, noise=0)
+        for axis, component in enumerate(direction):
+            total = Fraction(speed) * component
+            value = float(total / 499)
+            for sample in samples[1::2]:
+                sample["v"][axis] = value
+            samples[-1]["v"][axis] = float(total - 498 * Fraction(value))
+        _save(tmp_path, "phone", platform="ios", facts=facts, motion=_step("still", samples, "g"))
+        assert main(args) == exit_code
+        assert json.loads(capsys.readouterr().out)["sensors"]["gyroscope"]["average"] == speed
+
+    above = math.nextafter(0.025, math.inf)
+    for count, split, noise, exit_code in [
+        (440, 440, 0.025, 0),
+        (440, 440, above, 1),
+        (442, 174, 0.025, 0),
+        (442, 92, above, 1),
+    ]:
+        samples = _still(count=count, gravity=-1, noise=0, turning=noise)
+        for sample in samples[2 * split + 1 :: 2]:
+            sample["v"][0], sample["v"][2] = sample["v"][2], 0.0
+        _save(tmp_path, "phone", platform="ios", facts=facts, motion=_step("still", samples, "g"))
+        assert main(args) == exit_code
+        assert json.loads(capsys.readouterr().out)["sensors"]["gyroscope"]["noise"] == noise
+
+    assert main([*args[:-1], "2" * 32]) == 1
+    assert json.loads(capsys.readouterr().out)["sensors"] == {}
+    assert main([*args[:-1], "2" * 32, "--run-id", "1" * 32]) == 2
+    assert "supply --run-id only once" in capsys.readouterr().err
+
+
+def test_save_report_keeps_both_verdicts_and_finds_the_first_difference(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    facts = {"accent_names": "same file", "database_round_trip": "ok"}
+    ios = _save(tmp_path, "phone", platform="ios", facts=facts, events=[], motion=[])
+    android = str(tmp_path / "simulator.jsonl")
+    args = ["save-report", "--json", "--android", android, "simulator", "b" * 64, "2" * 32]
+    args += ["--ios", ios, "phone", "a" * 64, "1" * 32]
+    assert main(args) == 2
+    incomplete = json.loads(capsys.readouterr().out)
+    assert incomplete["platforms"]["android"]["reason"] == "missing_recording"
+    assert incomplete["platforms"]["ios"]["status"] == "passed"
+
+    _save(tmp_path, "simulator", build="b" * 64, facts=facts, events=[], motion=[])
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["counts"]["passed"] == 2
+
+    pins = [hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in (android, ios)]
+    with pytest.raises(SystemExit) as error:
+        main(["save-report", *args[2:], "--sha256", pins[0], "--json"])
+    assert error.value.code == 2
+    assert not capsys.readouterr().out
+
+    pinned = [*args, "--sha256", *pins]
+    assert main(pinned) == 0
+    assert json.loads(capsys.readouterr().out)["first_difference"] is None
+    assert main([*args, "--sha256", pins[0], ""]) == 2
+    assert json.loads(capsys.readouterr().out)["platforms"]["ios"]["reason"] == "missing_digest"
+
+    Path(android).write_bytes(Path(android).read_bytes()[:-1])
+    assert main(pinned) == 1
+    result = json.loads(capsys.readouterr().out)["platforms"]["android"]
+    assert result["save"]["reason"] == "invalid_recording"
+    assert result["reason"] == "digest_mismatch"
+
+    facts["file_round_trip"] = "failed: disk full"
+    for source, platform, build in (("phone", "ios", "a"), ("simulator", "android", "b")):
+        _save(tmp_path, source, platform=platform, build=build * 64, facts=facts, motion=[])
+    assert main(args) == 1
+    assert json.loads(capsys.readouterr().out)["first_difference"] is None
+
+    ios_pin = hashlib.sha256(Path(ios).read_bytes()).hexdigest()
+    assert main([*args, "--sha256", pins[0], ios_pin]) == 1
+    assert json.loads(capsys.readouterr().out)["first_difference"] == {
+        "checkpoint": "digest",
+        "android": "failed",
+        "ios": "passed",
+    }
+
+    facts["database_round_trip"] = "failed: disk full"
+    _save(tmp_path, "simulator", build="b" * 64, facts=facts, motion=[])
+    assert main(args) == 1
+    assert json.loads(capsys.readouterr().out)["first_difference"] == {
+        "checkpoint": "save.database_round_trip",
+        "android": "failed",
+        "ios": "passed",
+    }
+
+    Path(ios).unlink()
+    _save(tmp_path, "simulator", build="b" * 64, id="3" * 32, facts=facts, motion=[])
+    assert main(args) == 1
+    failed = json.loads(capsys.readouterr().out)
+    assert failed["counts"] == {"passed": 0, "failed": 1, "inconclusive": 1}
+    assert failed["platforms"]["android"]["reason"] == "recording_mismatch"
+
+
+def test_worker_receipts_cannot_hide_failed_cleanup_or_authorize_replaced_claims(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = ["save-report", "--json"]
+    job = ["--receipts", "3" * 32, "f" * 40]
+    pins = ["--receipt-sha256"]
+    facts = {"accent_names": "same file", "database_round_trip": "ok"}
+    for platform, source, launch in (
+        ("android", "simulator", "2" * 32),
+        ("ios", "phone", "1" * 32),
+    ):
+        path = _save(tmp_path, source, platform=platform, facts=facts, motion=[])
+        args += [f"--{platform}", path, source, "a" * 64, launch]
+        receipt = tmp_path / f"{platform}.json"
+        worker = {
+            "format": 1,
+            "run_id": job[1],
+            "revision": job[2],
+            "platform": platform,
+            "recording": launch,
+            "sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest(),
+            "interaction": "passed",
+            "cleanup": "passed",
+        }
+        receipt.write_text(json.dumps(worker))
+        job.append(str(receipt))
+        pins.append(hashlib.sha256(receipt.read_bytes()).hexdigest())
+
+    phone = tmp_path / "phone.jsonl"
+    recording = phone.read_bytes()
+    phone.write_bytes(recording.replace(b"Test phone", b"Other phone"))
+    assert main([*args, *job, *pins]) == 1
+    checks = json.loads(capsys.readouterr().out)["platforms"]["ios"]["checkpoints"]
+    assert checks["save"]["status"] == "passed"
+    assert checks["digest"] == {"status": "failed", "reason": "digest_mismatch"}
+
+    phone.write_bytes(recording)
+    assert main([*args, *job, *pins]) == 0
+    assert json.loads(capsys.readouterr().out)["checkpoint_counts"]["passed"] == 10
+    assert main(["still-report", *args[1:], *job, *pins]) == 2
+    still = json.loads(capsys.readouterr().out)
+    assert still["checkpoint_counts"]["passed"] == 10
+    assert still["checkpoint_counts"]["inconclusive"] == 4
+    assert still["first_difference"] is None
+    assert main([*args, *job]) == 2
+    assert json.loads(capsys.readouterr().out)["counts"]["inconclusive"] == 2
+
+    wrong_pair = ["--receipts", "4" * 32, *job[2:]]
+    assert main([*args, *wrong_pair, *pins]) == 1
+    results = json.loads(capsys.readouterr().out)["platforms"]
+    for platform in ("android", "ios"):
+        result = results[platform]
+        checks = result["checkpoints"]
+        assert checks["identity"] == {"status": "failed", "reason": "run_id_mismatch"}
+        assert "receipt" not in result
+        for check in ("interaction", "digest", "cleanup"):
+            assert checks[check]["status"] == "inconclusive"
+
+    ios = tmp_path / "ios.json"
+    original = ios.read_bytes()
+    ios.write_text(json.dumps(json.loads(original) | {"cleanup": "failed", "sha256": None}))
+    pins[2] = hashlib.sha256(ios.read_bytes()).hexdigest()
+    phone.unlink()
+    assert main([*args, *job, *pins]) == 1
+    result = json.loads(capsys.readouterr().out)["platforms"]["ios"]
+    assert result["reason"] == "cleanup_failed"
+    assert result["save"]["reason"] == "missing_recording"
+    assert result["checkpoints"]["digest"]["reason"] == "missing_digest"
+
+    ios.write_bytes(original)
+    assert main([*args, *job, *pins]) == 1
+    rejected = json.loads(capsys.readouterr().out)["platforms"]["ios"]
+    assert rejected["reason"] == "receipt_sha256_mismatch"
+    assert "receipt" not in rejected
+    assert rejected["checkpoints"]["cleanup"]["status"] == "inconclusive"
 
 
 def test_a_stale_recording_is_not_accepted(phone: Path) -> None:
@@ -565,6 +844,11 @@ def test_save_never_replaces_a_file(
         TOOL["publish"](b"new", output)
     assert output.read_bytes() == saved
 
+    assert main(["save", str(tmp_path / "manual.jsonl"), "--serial", "phone-1", "--json"]) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["run_id"] is None
+    assert receipt["sha256"] == hashlib.sha256(saved).hexdigest()
+
     (phone / "recording.jsonl").write_bytes(saved[:-20])
     assert main(["save", str(tmp_path / "cut.jsonl"), "--serial", "phone-1"]) == 2
     assert not (tmp_path / "cut.jsonl").exists()
@@ -596,7 +880,6 @@ def test_phone_problems_are_explained(
 
     run = ["run", str(tmp_path / "out.jsonl"), "--serial"]
     monkeypatch.setenv("FAKE_START", "Error: Activity class does not exist.")
-    monkeypatch.setattr(TOOL["Android"], "record", lambda self: self.open_app())
     assert main([*run, "phone-1"]) == 2
     assert "install it first" in capsys.readouterr().err
     monkeypatch.delenv("FAKE_START")
@@ -765,6 +1048,45 @@ def test_the_build_script_reads_its_settings(tmp_path: Path) -> None:
         (tmp_path / name).rename(programs / name)
 
 
+def test_the_iphone_build_script_reads_its_settings(tmp_path: Path) -> None:
+    programs = tmp_path / "bin"
+    programs.mkdir()
+    for name in ("swiftc", "sha256sum", "timeout"):
+        (programs / name).write_text("#!/bin/sh\nexit 1\n")
+        (programs / name).chmod(0o755)
+
+    def build(path: str = f"{programs}:/usr/bin:/bin", sdk: str = "sdk") -> str:
+        result = subprocess.run(
+            ["/bin/bash", str(EXAMPLE / "ios/build.sh"), "phone"],
+            cwd=tmp_path,
+            env={"HOME": str(tmp_path), "PATH": path, "DARWIN_SDK": sdk, "SIMBOX_HOME": "home"},
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert result.returncode != 0
+        return result.stderr
+
+    assert "Set DARWIN_SDK" in build()
+    developer = tmp_path / "sdk/Developer"
+    (developer / "Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk").mkdir(parents=True)
+    (developer / "Toolchains/XcodeDefault.xctoolchain/usr/lib/swift").mkdir(parents=True)
+    linker = tmp_path / "sdk/toolset/bin/ld64.lld"
+    linker.parent.mkdir(parents=True)
+    linker.symlink_to("/bin/sh")
+    # The fake programs stop the build just after it has made its folder.
+    build()
+    assert (tmp_path / "home/parity-probe").is_dir()
+    assert not (EXAMPLE / "ios/home").exists()
+
+    (programs / "dirname").symlink_to("/usr/bin/dirname")
+    for name in ("sha256sum", "timeout"):
+        (programs / name).rename(tmp_path / name)
+        assert f"Install {name} first." in build(path=str(programs))
+        (tmp_path / name).rename(programs / name)
+
+
 HARNESS = r"""package org.example.simboxparity;
 import java.io.File;
 import java.io.IOException;
@@ -799,6 +1121,19 @@ final class Harness {
             check(full.add(true, count, 0, 0, 0));
         }
         check(!full.add(true, 0, 0, 0, 0));
+        // One of the two sensors sent nothing here, so the walk still has to be done.
+        recording.motions.put("walk", new Recording.Motion("walk", null, "rad/s"));
+        check(recording.missing().equals("3. Tilt, 4. Walk"));
+        recording.lifecycle.clear();
+        recording.motions.put("tilt", new Recording.Motion("tilt", null, null));
+        recording.motions.put("walk", full);
+        check(recording.missing().equals("1. Leave and come back"));
+        for (String event : "pause stop save restart start resume".split(" ")) {
+            recording.lifecycle.add(event);
+        }
+        check(recording.missing().isEmpty());
+        check(Recording.getReady("tilt", true).startsWith("Step 1 is not finished"));
+        check(Recording.getReady("tilt", false).startsWith("Get ready to tilt"));
     }
     private static void check(boolean fine) {
         if (!fine) throw new AssertionError();
@@ -841,3 +1176,45 @@ def test_the_app_writes_what_the_tool_reads(tmp_path: Path) -> None:
         "org",
         "out.jsonl",
     ]
+
+
+SWIFT_HARNESS = r"""import Foundation
+
+let place = URL(fileURLWithPath: CommandLine.arguments[1])
+let recording = Recording(source: "simulator", build: String(repeating: "a", count: 64),
+                          id: String(repeating: "b", count: 32), model: "Say \"é\" \\ 😀")
+recording.checkFiles(in: place.deletingLastPathComponent())
+let still = Recording.Motion("still", accelerometer: true, gyroscope: true)
+precondition(still.add("accelerometer", seconds: 5.5, 0.1, -1.0e-10, 1))
+precondition(still.add("gyroscope", seconds: 5.25, 4, 5, 6))
+precondition(!still.add("accelerometer", seconds: 6, .nan, 0, 0))
+// One of the two sensors sent nothing here, so the walk still has to be done.
+let walk = Recording.Motion("walk", accelerometer: true, gyroscope: true)
+precondition(walk.add("accelerometer", seconds: 1, 0, 0, 1))
+recording.motions = [still, walk]
+precondition(recording.missing() == "1. Leave and come back, 3. Tilt, 4. Walk")
+for event in ["resign", "background", "foreground", "active"] { recording.note(event) }
+precondition(walk.add("gyroscope", seconds: 1, 0, 0, 1))
+recording.motions.append(Recording.Motion("tilt", accelerometer: false, gyroscope: false))
+precondition(recording.missing().isEmpty)
+precondition(Recording.getReady("tilt", leaving: true).hasPrefix("Step 1 is not finished"))
+precondition(Recording.getReady("tilt", leaving: false).hasPrefix("Get ready to tilt"))
+try recording.write(to: place)
+"""
+
+
+@pytest.mark.skipif(not shutil.which("swiftc"), reason="needs the Swift toolchain")
+def test_the_iphone_app_writes_what_the_tool_reads(tmp_path: Path) -> None:
+    (tmp_path / "main.swift").write_text(SWIFT_HARNESS, encoding="utf-8")
+    program, output = tmp_path / "harness", tmp_path / "out.jsonl"
+    source = EXAMPLE / "ios/Recording.swift"
+    for command in (["swiftc", tmp_path / "main.swift", source, "-o", program], [program, output]):
+        subprocess.run(command, check=True, timeout=240)
+    recording = parse(output.read_bytes())
+    assert recording.model == 'Say "é" \\ 😀'
+    assert recording.facts["file_round_trip"] == "ok"
+    assert recording.motions["still"].readings == {
+        # The app writes g, which the tool reads as m/s2.
+        "accelerometer": [(250_000_000, 0.1 * 9.80665, -1.0e-10 * 9.80665, 9.80665)],
+        "gyroscope": [(0, 4.0, 5.0, 6.0)],
+    }

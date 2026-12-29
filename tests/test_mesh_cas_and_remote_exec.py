@@ -568,6 +568,7 @@ class TestFeatureGatingAndRemoteExec:
         gradlew.write_text(
             "#!/bin/sh\n"
             "set -eu\n"
+            'if [ -n "${SIMBOX_HOME:-}${SWIFT_aPi_KeY:-}" ]; then exit 10; fi\n'
             'if [ -n "${SIMBOX_AUTH_TOKEN:-}" ]; then echo "LEAKED_TOKEN" >&2; exit 9; fi\n'
             'if [ "${CUSTOM_BUILD_FLAG:-}" != "release-42" ]; then '
             'echo "MISSING_FLAG" >&2; exit 8; fi\n'
@@ -595,6 +596,8 @@ class TestFeatureGatingAndRemoteExec:
             "simbox.fabric.mesh_protocol.shutil.which",
             lambda name: git_real if name == "git" else None,
         )
+        monkeypatch.setenv("SIMBOX_HOME", str(tmp_path / "private"))
+        monkeypatch.setenv("SWIFT_aPi_KeY", "private")
         monkeypatch.setenv("SIMBOX_AUTH_TOKEN", "must-not-leak-to-step")
 
         with _live_console(tmp_path) as (_srv, origin, _console_paths):
@@ -2671,7 +2674,9 @@ class TestFeatureGatingAndRemoteExec:
         key_path = tmp_path / "loopback.key"
         openssl_cnf = tmp_path / "openssl.cnf"
         openssl_cnf.write_text(
-            "[req]\ndistinguished_name = dn\nprompt = no\n[dn]\nCN = 127.0.0.1\n",
+            "[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = tls\n"
+            "[dn]\nCN = 127.0.0.1\n[tls]\nbasicConstraints = critical,CA:FALSE\n"
+            "subjectAltName = IP:127.0.0.1\n",
             encoding="utf-8",
         )
         subprocess.run(

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import fcntl
 import hashlib
 import json
 import logging
@@ -15,20 +14,26 @@ import secrets
 import shutil
 import stat
 import struct
-import sys
 import tempfile
 import xml.parsers.expat
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from simbox.core.fs import (
+    LockFileTypeError,
     atomic_write_json,
     fsync_dir,
+    fsync_dir_strict,
+    open_locked,
     read_bounded_regular_bytes,
     remove_path_force,
     try_atomic_dir_exchange,
+    unlock_and_close,
 )
+from simbox.core.fs import try_rename_noreplace as _try_rename_noreplace
 from simbox.core.validate import (
     has_control_chars,
     has_surrogates,
@@ -58,9 +63,6 @@ _MAX_INFO_PLIST_BYTES = 4 * 1024 * 1024
 _MAX_MANIFEST_JSON_BYTES = 32 * 1024 * 1024
 _MAX_SYMLINK_HOPS = 40
 _MAX_ARTIFACT_NAME_LEN = 255
-_AT_FDCWD = -100
-_RENAME_NOREPLACE = 1
-_DARWIN_RENAME_EXCL = 0x00000004
 _EPOCH_MIN_UTC = datetime.min.replace(tzinfo=UTC)
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
@@ -518,41 +520,100 @@ def _compute_artifact_id(
 ) -> str:
     """Compute canonical SHA-256 digest over header metadata and sorted entry records."""
     digest = hashlib.sha256()
-    header = (
-        json.dumps(
-            {
-                "digest_version": digest_version,
-                "schema_version": schema_version,
-                "kind": kind,
-                "root_type": root_type,
-            },
-            separators=(",", ":"),
-            sort_keys=True,
-            ensure_ascii=False,
-            allow_nan=False,
-        )
-        + "\n"
+    encoder = json.JSONEncoder(
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     )
-    digest.update(header.encode("utf-8"))
+
+    def add(record: object) -> None:
+        digest.update((encoder.encode(record) + "\n").encode("utf-8"))
+
+    add(
+        {
+            "digest_version": digest_version,
+            "schema_version": schema_version,
+            "kind": kind,
+            "root_type": root_type,
+        }
+    )
     for entry in entries:
-        line = (
-            json.dumps(
-                [
-                    entry.rel_path,
-                    _entry_kind_token(entry),
-                    entry.sha256,
-                    entry.size_bytes,
-                    entry.mode & 0o777,
-                    entry.link_target,
-                ],
-                separators=(",", ":"),
-                ensure_ascii=False,
-                allow_nan=False,
-            )
-            + "\n"
+        add(
+            [
+                entry.rel_path,
+                _entry_kind_token(entry),
+                entry.sha256,
+                entry.size_bytes,
+                entry.mode & 0o777,
+                entry.link_target,
+            ]
         )
-        digest.update(line.encode("utf-8"))
     return digest.hexdigest()
+
+
+def _read_artifact_link(path: Path, root: Path, *, staging: bool) -> str:
+    try:
+        target = os.readlink(path)
+    except OSError as exc:
+        context = "" if staging else " in artifact"
+        raise FabricError(f"Failed to read symlink {path}{context}: {exc}") from exc
+    _validate_contained_symlink(path, target, root)
+    return target
+
+
+def _walk_artifact(
+    root: Path, *, staging: bool, max_files: int
+) -> Iterator[tuple[Path, str, int, str | None]]:
+    """Walk the source afresh for each pass, yielding path, relative name, mode and link target."""
+
+    def on_error(exc: OSError) -> None:
+        if staging:
+            raise FabricError(f"Failed to walk source artifact during staging: {exc}") from exc
+        raise FabricError(f"Failed to inspect artifact entry {exc.filename}: {exc}") from exc
+
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(
+        root, topdown=True, followlinks=False, onerror=on_error
+    ):
+        dirnames.sort()
+        filenames.sort()
+        current_dir = Path(dirpath)
+        parts = current_dir.relative_to(root).parts
+        for listed_dir, names in ((True, dirnames), (False, filenames)):
+            for name in names:
+                _validate_entry_component(name, current_dir)
+                path = current_dir / name
+                try:
+                    mode = os.lstat(path).st_mode
+                except OSError as exc:
+                    if staging:
+                        raise FabricError(
+                            f"Failed to inspect {path} during staging: {exc}"
+                        ) from exc
+                    kind = "directory entry" if listed_dir else "entry"
+                    raise FabricError(f"Failed to inspect artifact {kind} {path}: {exc}") from exc
+
+                # A changed directory type takes precedence over the cap, a changed file does not.
+                is_link = stat.S_ISLNK(mode)
+                if listed_dir and not (is_link or stat.S_ISDIR(mode)):
+                    raise FabricError(f"Unsupported special file in artifact: {path}")
+                if count >= max_files:
+                    context = "" if staging else f": {root}"
+                    raise FabricError(
+                        f"Artifact exceeds maximum entry count of {max_files}{context}"
+                    )
+                count += 1
+
+                target = None
+                if listed_dir and is_link:
+                    target = _read_artifact_link(path, root, staging=staging)
+                rel_path = "/".join((*parts, name))
+                if not staging and "\\" in rel_path:
+                    raise FabricError(f"Backslash not allowed in artifact path: {rel_path!r}")
+                if not listed_dir:
+                    if is_link:
+                        target = _read_artifact_link(path, root, staging=staging)
+                    elif not stat.S_ISREG(mode):
+                        raise FabricError(f"Unsupported special file in artifact: {path}")
+                yield path, rel_path, mode, target
 
 
 def _fingerprint_directory(
@@ -565,145 +626,39 @@ def _fingerprint_directory(
     effective_max_bytes = MAX_ARTIFACT_TOTAL_BYTES if max_total_bytes is None else max_total_bytes
     entries: list[ArtifactEntry] = []
     running_total = 0
-
-    def _on_walk_error(exc: OSError) -> None:
-        raise FabricError(f"Failed to inspect artifact entry {exc.filename}: {exc}") from exc
-
-    for dirpath, dirnames, filenames in os.walk(
-        resolved_root,
-        topdown=True,
-        followlinks=False,
-        onerror=_on_walk_error,
+    for path, rel_path, mode, target in _walk_artifact(
+        resolved_root, staging=False, max_files=effective_max_files
     ):
-        dirnames.sort()
-        filenames.sort()
-        current_dir = Path(dirpath)
-        rel_dir = current_dir.relative_to(resolved_root)
-        rel_dir_parts = rel_dir.parts
-
-        for name in dirnames:
-            _validate_entry_component(name, current_dir)
-            entry_path = current_dir / name
-            try:
-                st = os.lstat(entry_path)
-            except OSError as exc:
+        permissions = stat.S_IMODE(mode) & 0o777
+        if target is not None:
+            target_bytes = target.encode("utf-8")
+            size = len(target_bytes)
+            if running_total + size > effective_max_bytes:
                 raise FabricError(
-                    f"Failed to inspect artifact directory entry {entry_path}: {exc}"
-                ) from exc
-            if stat.S_ISLNK(st.st_mode):
-                if len(entries) >= effective_max_files:
-                    raise FabricError(
-                        f"Artifact exceeds maximum entry count of {effective_max_files}: "
-                        f"{resolved_root}"
-                    )
-                try:
-                    raw_target = os.readlink(entry_path)
-                except OSError as exc:
-                    raise FabricError(
-                        f"Failed to read symlink {entry_path} in artifact: {exc}"
-                    ) from exc
-                _validate_contained_symlink(entry_path, raw_target, resolved_root)
-                rel_path = "/".join((*rel_dir_parts, name))
-                if "\\" in rel_path:
-                    raise FabricError(f"Backslash not allowed in artifact path: {rel_path!r}")
-                target_bytes = raw_target.encode("utf-8")
-                if running_total + len(target_bytes) > effective_max_bytes:
-                    raise FabricError(
-                        f"Artifact exceeds maximum total size of {effective_max_bytes} bytes"
-                    )
-                running_total += len(target_bytes)
-                entries.append(
-                    ArtifactEntry(
-                        rel_path=rel_path,
-                        sha256=hashlib.sha256(target_bytes).hexdigest(),
-                        size_bytes=len(target_bytes),
-                        mode=stat.S_IMODE(st.st_mode) & 0o777,
-                        is_symlink=True,
-                        link_target=raw_target,
-                    )
+                    f"Artifact exceeds maximum total size of {effective_max_bytes} bytes"
                 )
-            elif stat.S_ISDIR(st.st_mode):
-                if len(entries) >= effective_max_files:
-                    raise FabricError(
-                        f"Artifact exceeds maximum entry count of {effective_max_files}: "
-                        f"{resolved_root}"
-                    )
-                rel_path = "/".join((*rel_dir_parts, name))
-                if "\\" in rel_path:
-                    raise FabricError(f"Backslash not allowed in artifact path: {rel_path!r}")
-                entries.append(
-                    ArtifactEntry(
-                        rel_path=rel_path,
-                        sha256=EMPTY_SHA256,
-                        size_bytes=0,
-                        mode=stat.S_IMODE(st.st_mode) & 0o777,
-                        is_symlink=False,
-                        link_target=None,
-                        is_dir=True,
-                    )
-                )
-            else:
-                raise FabricError(f"Unsupported special file in artifact: {entry_path}")
-
-        for name in filenames:
-            _validate_entry_component(name, current_dir)
-            entry_path = current_dir / name
-            try:
-                st = os.lstat(entry_path)
-            except OSError as exc:
-                raise FabricError(f"Failed to inspect artifact entry {entry_path}: {exc}") from exc
-            if len(entries) >= effective_max_files:
-                raise FabricError(
-                    f"Artifact exceeds maximum entry count of {effective_max_files}: "
-                    f"{resolved_root}"
-                )
-            rel_path = "/".join((*rel_dir_parts, name))
-            if "\\" in rel_path:
-                raise FabricError(f"Backslash not allowed in artifact path: {rel_path!r}")
-
-            if stat.S_ISLNK(st.st_mode):
-                try:
-                    raw_target = os.readlink(entry_path)
-                except OSError as exc:
-                    raise FabricError(
-                        f"Failed to read symlink {entry_path} in artifact: {exc}"
-                    ) from exc
-                _validate_contained_symlink(entry_path, raw_target, resolved_root)
-                target_bytes = raw_target.encode("utf-8")
-                if running_total + len(target_bytes) > effective_max_bytes:
-                    raise FabricError(
-                        f"Artifact exceeds maximum total size of {effective_max_bytes} bytes"
-                    )
-                running_total += len(target_bytes)
-                entries.append(
-                    ArtifactEntry(
-                        rel_path=rel_path,
-                        sha256=hashlib.sha256(target_bytes).hexdigest(),
-                        size_bytes=len(target_bytes),
-                        mode=stat.S_IMODE(st.st_mode) & 0o777,
-                        is_symlink=True,
-                        link_target=raw_target,
-                    )
-                )
-            elif stat.S_ISREG(st.st_mode):
-                file_sha, file_size, file_mode, _hdr, _ = _hash_regular_file(
-                    entry_path,
-                    running_total_bytes=running_total,
-                    max_total_bytes=effective_max_bytes,
-                )
-                running_total += file_size
-                entries.append(
-                    ArtifactEntry(
-                        rel_path=rel_path,
-                        sha256=file_sha,
-                        size_bytes=file_size,
-                        mode=file_mode,
-                        is_symlink=False,
-                        link_target=None,
-                    )
-                )
-            else:
-                raise FabricError(f"Unsupported special file in artifact: {entry_path}")
+            digest = hashlib.sha256(target_bytes).hexdigest()
+        elif stat.S_ISDIR(mode):
+            digest = EMPTY_SHA256
+            size = 0
+        else:
+            digest, size, permissions, _, _ = _hash_regular_file(
+                path,
+                running_total_bytes=running_total,
+                max_total_bytes=effective_max_bytes,
+            )
+        running_total += size
+        entries.append(
+            ArtifactEntry(
+                rel_path=rel_path,
+                sha256=digest,
+                size_bytes=size,
+                mode=permissions,
+                is_symlink=target is not None,
+                link_target=target,
+                is_dir=stat.S_ISDIR(mode),
+            )
+        )
 
     entries.sort(key=lambda item: item.rel_path)
     return tuple(entries), running_total
@@ -815,17 +770,21 @@ def verify_artifact_path(source: Path | str, expected_manifest: ArtifactManifest
             f"expected_manifest must be an ArtifactManifest, got {type(expected_manifest).__name__}"
         )
     _validate_input_path(source)
-    if (
-        _compute_artifact_id(
-            expected_manifest.entries,
-            schema_version=expected_manifest.schema_version,
-            kind=expected_manifest.kind,
-            root_type=expected_manifest.root_type,
-        )
-        != expected_manifest.artifact_id
-    ):
+    if _manifest_id(expected_manifest) != expected_manifest.artifact_id:
         return False
+    return _matches_payload(source, expected_manifest)
 
+
+def _manifest_id(manifest: ArtifactManifest) -> str:
+    return _compute_artifact_id(
+        manifest.entries,
+        schema_version=manifest.schema_version,
+        kind=manifest.kind,
+        root_type=manifest.root_type,
+    )
+
+
+def _matches_payload(source: Path | str, expected_manifest: ArtifactManifest) -> bool:
     single_rel: str | None = None
     if (
         expected_manifest.root_type == "file"
@@ -963,22 +922,10 @@ def _copy_regular_file_safe(
 
 def _fsync_dir_strict(path: Path) -> None:
     """Sync a staged directory strictly, raising :class:`FabricError` on failure."""
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    fd = -1
     try:
-        fd = os.open(path, flags)
-        os.fsync(fd)
+        fsync_dir_strict(path, follow_symlinks=False)
     except OSError as exc:
         raise FabricError(f"Failed syncing staged artifact directory {path}: {exc}") from exc
-    finally:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
 
 
 def _stage_artifact_payload(
@@ -1000,106 +947,34 @@ def _stage_artifact_payload(
         raise FabricError(f"Failed to create staging payload directory: {exc}") from exc
 
     running_total = 0
-    file_count = 0
     staged_dir_modes: list[tuple[Path, int]] = []
-
-    def _on_walk_error(exc: OSError) -> None:
-        raise FabricError(f"Failed to walk source artifact during staging: {exc}") from exc
-
-    for dirpath, dirnames, filenames in os.walk(
-        resolved_source,
-        topdown=True,
-        followlinks=False,
-        onerror=_on_walk_error,
+    for src_entry, rel_path, mode, target in _walk_artifact(
+        resolved_source, staging=True, max_files=MAX_ARTIFACT_FILES
     ):
-        dirnames.sort()
-        filenames.sort()
-        current_dir = Path(dirpath)
-        rel_dir = current_dir.relative_to(resolved_source)
-        dst_dir = staged_payload / rel_dir
-
-        for name in dirnames:
-            _validate_entry_component(name, current_dir)
-            src_entry = current_dir / name
-            dst_entry = dst_dir / name
-            try:
-                st = os.lstat(src_entry)
-            except OSError as exc:
-                raise FabricError(f"Failed to inspect {src_entry} during staging: {exc}") from exc
-            if stat.S_ISLNK(st.st_mode):
-                file_count += 1
-                if file_count > MAX_ARTIFACT_FILES:
-                    raise FabricError(
-                        f"Artifact exceeds maximum entry count of {MAX_ARTIFACT_FILES}"
-                    )
-                try:
-                    raw_target = os.readlink(src_entry)
-                except OSError as exc:
-                    raise FabricError(f"Failed to read symlink {src_entry}: {exc}") from exc
-                _validate_contained_symlink(src_entry, raw_target, resolved_source)
-                target_bytes = raw_target.encode("utf-8")
-                running_total += len(target_bytes)
-                if running_total > MAX_ARTIFACT_TOTAL_BYTES:
-                    raise FabricError(
-                        f"Artifact exceeds maximum total size of {MAX_ARTIFACT_TOTAL_BYTES} bytes"
-                    )
-                try:
-                    os.symlink(raw_target, dst_entry)
-                except OSError as exc:
-                    raise FabricError(f"Failed to stage symlink {dst_entry}: {exc}") from exc
-            elif stat.S_ISDIR(st.st_mode):
-                file_count += 1
-                if file_count > MAX_ARTIFACT_FILES:
-                    raise FabricError(
-                        f"Artifact exceeds maximum entry count of {MAX_ARTIFACT_FILES}"
-                    )
-                try:
-                    dst_entry.mkdir(mode=0o700)
-                    os.chmod(dst_entry, 0o700)
-                except OSError as exc:
-                    raise FabricError(
-                        f"Failed to create staged directory {dst_entry}: {exc}"
-                    ) from exc
-                staged_dir_modes.append((dst_entry, stat.S_IMODE(st.st_mode) & 0o777))
-            else:
-                raise FabricError(f"Unsupported special file in artifact: {src_entry}")
-
-        for name in filenames:
-            _validate_entry_component(name, current_dir)
-            src_entry = current_dir / name
-            dst_entry = dst_dir / name
-            try:
-                st = os.lstat(src_entry)
-            except OSError as exc:
-                raise FabricError(f"Failed to inspect {src_entry} during staging: {exc}") from exc
-            file_count += 1
-            if file_count > MAX_ARTIFACT_FILES:
-                raise FabricError(f"Artifact exceeds maximum entry count of {MAX_ARTIFACT_FILES}")
-            if stat.S_ISLNK(st.st_mode):
-                try:
-                    raw_target = os.readlink(src_entry)
-                except OSError as exc:
-                    raise FabricError(f"Failed to read symlink {src_entry}: {exc}") from exc
-                _validate_contained_symlink(src_entry, raw_target, resolved_source)
-                target_bytes = raw_target.encode("utf-8")
-                running_total += len(target_bytes)
-                if running_total > MAX_ARTIFACT_TOTAL_BYTES:
-                    raise FabricError(
-                        f"Artifact exceeds maximum total size of {MAX_ARTIFACT_TOTAL_BYTES} bytes"
-                    )
-                try:
-                    os.symlink(raw_target, dst_entry)
-                except OSError as exc:
-                    raise FabricError(f"Failed to stage symlink {dst_entry}: {exc}") from exc
-            elif stat.S_ISREG(st.st_mode):
-                copied = _copy_regular_file_safe(
-                    src_entry,
-                    dst_entry,
-                    running_total_bytes=running_total,
+        dst_entry = staged_payload / rel_path
+        if target is not None:
+            running_total += len(target.encode("utf-8"))
+            if running_total > MAX_ARTIFACT_TOTAL_BYTES:
+                raise FabricError(
+                    f"Artifact exceeds maximum total size of {MAX_ARTIFACT_TOTAL_BYTES} bytes"
                 )
-                running_total += copied
-            else:
-                raise FabricError(f"Unsupported special file in artifact: {src_entry}")
+            try:
+                os.symlink(target, dst_entry)
+            except OSError as exc:
+                raise FabricError(f"Failed to stage symlink {dst_entry}: {exc}") from exc
+        elif stat.S_ISDIR(mode):
+            try:
+                dst_entry.mkdir(mode=0o700)
+                os.chmod(dst_entry, 0o700)
+            except OSError as exc:
+                raise FabricError(f"Failed to create staged directory {dst_entry}: {exc}") from exc
+            staged_dir_modes.append((dst_entry, stat.S_IMODE(mode) & 0o777))
+        else:
+            running_total += _copy_regular_file_safe(
+                src_entry,
+                dst_entry,
+                running_total_bytes=running_total,
+            )
 
     # Sync directory entries bottom-up before applying restrictive modes (e.g. 0o500),
     # then restore exact directory permissions so they still match the canonical digest.
@@ -1178,80 +1053,6 @@ def _matches_blob_identity(
     if stat.S_ISDIR(st.st_mode):
         return False
     return (int(st.st_dev), int(st.st_ino)) == expected_id
-
-
-def _try_rename_noreplace(src: Path, dst: Path) -> bool | None:
-    """Atomically rename ``src`` to ``dst`` only when ``dst`` does not exist.
-
-    Uses Linux ``renameat2(RENAME_NOREPLACE)`` and macOS ``renamex_np(RENAME_EXCL)``.
-    Returns ``True`` on success, ``False`` if ``dst`` already exists (``EEXIST`` / ``ENOTEMPTY``),
-    or ``None`` if atomic no-clobber rename is unavailable on this host/FS.
-    Raises ``OSError`` for any other rename error.
-    """
-    if sys.platform == "darwin":
-        import ctypes
-
-        try:
-            libsystem = ctypes.CDLL("libSystem.B.dylib", use_errno=True)
-            renamex_np = libsystem.renamex_np
-        except (OSError, AttributeError):
-            return None
-
-        renamex_np.argtypes = [
-            ctypes.c_char_p,
-            ctypes.c_char_p,
-            ctypes.c_uint,
-        ]
-        renamex_np.restype = ctypes.c_int
-        ctypes.set_errno(0)
-        rc = renamex_np(
-            os.fsencode(src),
-            os.fsencode(dst),
-            _DARWIN_RENAME_EXCL,
-        )
-        if rc == 0:
-            return True
-        err = ctypes.get_errno()
-        if err in (errno.EEXIST, errno.ENOTEMPTY):
-            return False
-        if err in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
-            return None
-        raise OSError(err, os.strerror(err), str(src), None, str(dst))
-
-    if sys.platform != "linux":
-        return None
-    import ctypes
-
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        renameat2 = libc.renameat2
-    except (OSError, AttributeError):
-        return None
-
-    renameat2.argtypes = [
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_uint,
-    ]
-    renameat2.restype = ctypes.c_int
-    ctypes.set_errno(0)
-    rc = renameat2(
-        _AT_FDCWD,
-        os.fsencode(src),
-        _AT_FDCWD,
-        os.fsencode(dst),
-        _RENAME_NOREPLACE,
-    )
-    if rc == 0:
-        return True
-    err = ctypes.get_errno()
-    if err == errno.EEXIST:
-        return False
-    if err in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
-        return None
-    raise OSError(err, os.strerror(err), str(src), None, str(dst))
 
 
 def _path_is_absent(path: Path) -> bool:
@@ -1350,38 +1151,19 @@ def _backup_manifest_file(src: Path, dst: Path) -> int | None:
 def _store_advisory_lock(store_root: Path) -> Iterator[None]:
     """Acquire an exclusive advisory lock guarding artifact store mutations."""
     lock_path = store_root / ".simbox-artifacts.lock"
-    flags = (
-        os.O_CREAT
-        | os.O_RDWR
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    fd = -1
     try:
-        fd = os.open(lock_path, flags, 0o600)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise FabricError(f"Refusing to use non-regular artifact store lock file {lock_path}")
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fd = open_locked(lock_path)
+    except LockFileTypeError as exc:
+        raise FabricError(
+            f"Refusing to use non-regular artifact store lock file {lock_path}"
+        ) from exc
     except OSError as exc:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
         raise FabricError(f"Failed to acquire artifact store lock {lock_path}: {exc}") from exc
-    except BaseException:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        raise
 
     try:
         yield
     finally:
-        with contextlib.suppress(OSError):
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        with contextlib.suppress(OSError):
-            os.close(fd)
+        unlock_and_close(fd)
 
 
 class ArtifactStore:
@@ -1505,18 +1287,7 @@ class ArtifactStore:
         return manifest
 
     def _verify_loaded_manifest(self, aid: str, manifest: ArtifactManifest) -> bool:
-        """Verify ``manifest`` and its stored payload without re-reading the manifest file."""
-        if (
-            _compute_artifact_id(
-                manifest.entries,
-                schema_version=manifest.schema_version,
-                kind=manifest.kind,
-                root_type=manifest.root_type,
-            )
-            != aid
-        ):
-            return False
-
+        """Check stored bytes against the same frozen manifest whose ID was validated."""
         try:
             payload = self.payload_path(aid)
             payload_st = os.lstat(payload)
@@ -1524,12 +1295,15 @@ class ArtifactStore:
             return False
         if stat.S_ISLNK(payload_st.st_mode):
             return False
-        return verify_artifact_path(payload, manifest)
+        _validate_input_path(payload)
+        return _matches_payload(payload, manifest)
 
     def verified_manifest(self, artifact_id: str) -> ArtifactManifest:
         """Return the exact manifest checked against the stored payload."""
         manifest = self.get_manifest(artifact_id)
-        if not self._verify_loaded_manifest(artifact_id, manifest):
+        if _manifest_id(manifest) != artifact_id or not self._verify_loaded_manifest(
+            artifact_id, manifest
+        ):
             raise FabricError(
                 f"CAS artifact {artifact_id!r} failed local integrity verification",
                 hint="Store or build the artifact again before installing it.",
@@ -1641,7 +1415,6 @@ class ArtifactStore:
                     fsync_dir(backup_dir)
                     manifest_backup_path = backup_manifest_path
                     backup_manifest_id = _path_identity(manifest_backup_path)
-                orig_manifest_is_regular = existing_manifest_mode is not None
 
                 staged_manifest_path = stage_dir / "manifest.json"
                 try:
@@ -1679,16 +1452,21 @@ class ArtifactStore:
                 if has_existing_state:
                     preserve_backup = True
 
+                manifest_entry = _PublishedEntry(
+                    kind="manifest",
+                    live=dest_manifest_path,
+                    staged_id=staged_manifest_id,
+                    original_id=orig_manifest_id,
+                    original_type=(
+                        stat.S_ISREG if existing_manifest_mode is not None else stat.S_ISLNK
+                    ),
+                    original_meta=orig_manifest_meta,
+                )
+
                 def _manifest_conflict() -> bool:
                     if not had_existing_manifest:
                         return False
-                    staged, original, err = self._inspect_displaced_manifest_entry(
-                        staged_manifest_path,
-                        staged_manifest_id=staged_manifest_id,
-                        orig_manifest_id=orig_manifest_id,
-                        orig_manifest_meta=orig_manifest_meta,
-                        orig_manifest_is_regular=orig_manifest_is_regular,
-                    )
+                    staged, original, err = manifest_entry.inspect_displaced(staged_manifest_path)
                     return err is not None or (
                         not staged and not original and not _path_is_absent(staged_manifest_path)
                     )
@@ -1797,8 +1575,6 @@ class ArtifactStore:
                 except BaseException as exc:
                     preserved_paths: list[Path] = list(forward_displaced_paths)
                     restore_errors: list[str] = []
-                    manifest_restored = reused_manifest is not None or not had_existing_manifest
-                    blob_restored = blob_reused or not had_existing_blob
 
                     # On a racing replacement, restore the actual displaced entry
                     # with the same no-clobber protocol as a regular rollback.
@@ -1807,8 +1583,10 @@ class ArtifactStore:
                         preserved_paths.append(backup_manifest_path)
                         manifest_backup_path = staged_manifest_path
                         backup_manifest_id = _path_identity(staged_manifest_path)
-                        orig_manifest_is_regular = (
-                            _regular_file_identity(staged_manifest_path) is not None
+                        manifest_entry.original_type = (
+                            stat.S_ISREG
+                            if _regular_file_identity(staged_manifest_path) is not None
+                            else stat.S_ISLNK
                         )
                         restore_errors.append(
                             f"concurrent manifest replacement at {dest_manifest_path}"
@@ -1818,35 +1596,35 @@ class ArtifactStore:
                         if reused_manifest is not None:
                             manifest_restored = True
                         else:
-                            manifest_restored = self._rollback_manifest(
-                                dest_manifest_path=dest_manifest_path,
-                                had_existing_manifest=had_existing_manifest,
-                                orig_manifest_id=orig_manifest_id,
-                                orig_manifest_meta=orig_manifest_meta,
-                                orig_manifest_is_regular=orig_manifest_is_regular,
-                                manifest_backup_path=manifest_backup_path,
-                                backup_manifest_id=backup_manifest_id,
-                                staged_manifest_id=staged_manifest_id,
-                                stage_dir=stage_dir,
-                                preserved_paths=preserved_paths,
-                                restore_errors=restore_errors,
-                            )
+                            manifest_restored = _Rollback(
+                                entry=manifest_entry,
+                                stage=stage_dir,
+                                backup=manifest_backup_path,
+                                backup_id=backup_manifest_id,
+                                preserved=preserved_paths,
+                                errors=restore_errors,
+                            ).run()
                         preserve_backup = True
                         if blob_reused:
                             blob_restored = True
                         else:
-                            blob_restored = self._rollback_blob(
-                                dest_blob_dir=dest_blob_dir,
-                                had_existing_blob=had_existing_blob,
-                                orig_blob_id=orig_blob_id,
-                                orig_blob_is_dir=dest_blob_is_dir,
-                                active_blob_backup=_find_active_blob_backup(),
-                                blob_exchanged=blob_exchanged,
-                                staged_blob_id=staged_blob_id,
-                                stage_dir=stage_dir,
+                            blob_entry = _PublishedEntry(
+                                kind="blob",
+                                live=dest_blob_dir,
+                                staged_id=staged_blob_id,
+                                original_id=orig_blob_id,
+                                original_type=lambda mode: stat.S_ISDIR(mode) == dest_blob_is_dir,
+                            )
+                            blob_restored = _Rollback(
+                                entry=blob_entry,
+                                stage=stage_dir,
+                                backup=_find_active_blob_backup(),
+                                backup_id=orig_blob_id,
+                                preserved=preserved_paths,
+                                errors=restore_errors,
+                            ).run(
+                                exchanged=blob_exchanged,
                                 forward_displaced=bool(forward_displaced_paths),
-                                preserved_paths=preserved_paths,
-                                restore_errors=restore_errors,
                             )
                     except BaseException as rollback_exc:
                         surviving = [p for p in preserved_paths if not _path_is_absent(p)]
@@ -2051,13 +1829,7 @@ class ArtifactStore:
         if (
             parsed.schema_version != expected_manifest.schema_version
             or parsed.artifact_id != expected_manifest.artifact_id
-            or _compute_artifact_id(
-                parsed.entries,
-                schema_version=parsed.schema_version,
-                kind=parsed.kind,
-                root_type=parsed.root_type,
-            )
-            != expected_manifest.artifact_id
+            or _manifest_id(parsed) != expected_manifest.artifact_id
             or parsed.kind != expected_manifest.kind
             or parsed.root_type != expected_manifest.root_type
             or parsed.bundle_id != expected_manifest.bundle_id
@@ -2210,981 +1982,6 @@ class ArtifactStore:
             f"Post-publication artifact verification failed for {aid}: " + "; ".join(mismatches)
         )
 
-    @staticmethod
-    def _inspect_displaced_manifest_entry(
-        path: Path,
-        *,
-        staged_manifest_id: tuple[int, int] | None,
-        orig_manifest_id: tuple[int, int] | None,
-        orig_manifest_meta: tuple[int, int, int] | None,
-        orig_manifest_is_regular: bool,
-    ) -> tuple[bool, bool, OSError | None]:
-        displaced_st, displaced_stat_err = _probe_path_stat(path)
-        if displaced_stat_err is not None or displaced_st is None:
-            return False, False, displaced_stat_err
-        displaced_is_reg = stat.S_ISREG(displaced_st.st_mode)
-        displaced_is_symlink = stat.S_ISLNK(displaced_st.st_mode)
-        displaced_id = (int(displaced_st.st_dev), int(displaced_st.st_ino))
-        displaced_reg_id = displaced_id if displaced_is_reg else None
-        displaced_size_mtime = (
-            int(displaced_st.st_size),
-            int(displaced_st.st_mtime_ns),
-        )
-        # Note: moving an entry across directories via os.rename() updates st_ctime_ns
-        # per POSIX, while st_dev, st_ino, st_size, and st_mtime_ns remain invariant.
-        matches_staged = staged_manifest_id is not None and displaced_reg_id == staged_manifest_id
-        matches_orig = (
-            orig_manifest_id is not None
-            and (
-                orig_manifest_meta is None
-                or displaced_size_mtime == (orig_manifest_meta[0], orig_manifest_meta[1])
-            )
-            and (
-                displaced_reg_id == orig_manifest_id
-                if orig_manifest_is_regular
-                else (displaced_is_symlink and displaced_id == orig_manifest_id)
-            )
-        )
-        return matches_staged, matches_orig, None
-
-    def _handle_unrelated_isolated_manifest(
-        self,
-        *,
-        displaced_live: Path,
-        dest_manifest_path: Path,
-        stage_dir: Path,
-        manifest_backup_path: Path | None,
-        displaced_stat_err: OSError | None,
-        preserved_paths: list[Path],
-        restore_errors: list[str],
-    ) -> None:
-        if not _path_is_absent(displaced_live) and displaced_live not in preserved_paths:
-            preserved_paths.append(displaced_live)
-        if (
-            manifest_backup_path is not None
-            and not _path_is_absent(manifest_backup_path)
-            and manifest_backup_path not in preserved_paths
-        ):
-            preserved_paths.append(manifest_backup_path)
-
-        restored_unrelated = False
-        noreplace_unavailable = False
-        if displaced_stat_err is None:
-            try:
-                noreplace_result = _try_rename_noreplace(displaced_live, dest_manifest_path)
-                if noreplace_result is True:
-                    restored_unrelated = True
-                    with contextlib.suppress(OSError):
-                        fsync_dir(self.manifests_dir)
-                elif noreplace_result is None:
-                    noreplace_unavailable = True
-            except OSError:
-                restored_unrelated = False
-
-        backup_suffix = (
-            f"; preserved backup at {manifest_backup_path}"
-            if manifest_backup_path is not None
-            else ""
-        )
-        if restored_unrelated:
-            if displaced_live in preserved_paths:
-                preserved_paths.remove(displaced_live)
-            restore_errors.append(
-                f"manifest rollback conflict: concurrent replacement at {dest_manifest_path} "
-                f"was isolated and restored to {dest_manifest_path}{backup_suffix}"
-            )
-            return
-
-        with contextlib.suppress(OSError):
-            fsync_dir(stage_dir)
-        backup_and = (
-            f" and backup at {manifest_backup_path}" if manifest_backup_path is not None else ""
-        )
-        if displaced_stat_err is not None:
-            restore_errors.append(
-                f"manifest rollback conflict: could not inspect isolated entry at "
-                f"{displaced_live} ({displaced_stat_err}); preserved at "
-                f"{displaced_live}{backup_and}"
-            )
-        elif noreplace_unavailable:
-            restore_errors.append(
-                f"manifest rollback conflict: concurrent replacement at {dest_manifest_path} "
-                f"was isolated into staging and atomic no-clobber restoration "
-                f"(RENAME_NOREPLACE) is unavailable; preserved at "
-                f"{displaced_live}{backup_and}"
-            )
-        else:
-            restore_errors.append(
-                f"manifest rollback conflict: concurrent replacement at "
-                f"{dest_manifest_path} was isolated into staging; preserved at "
-                f"{displaced_live}{backup_and}"
-            )
-
-    def _cleanup_isolated_manifest(
-        self,
-        displaced_live: Path,
-        *,
-        dest_manifest_path: Path,
-        preserved_paths: list[Path],
-        restore_errors: list[str],
-    ) -> bool:
-        try:
-            os.unlink(displaced_live)
-        except FileNotFoundError:
-            if displaced_live in preserved_paths:
-                preserved_paths.remove(displaced_live)
-            return True
-        except OSError as cleanup_exc:
-            if _path_is_absent(displaced_live):
-                if displaced_live in preserved_paths:
-                    preserved_paths.remove(displaced_live)
-                return True
-            if displaced_live not in preserved_paths:
-                preserved_paths.append(displaced_live)
-            with contextlib.suppress(OSError):
-                fsync_dir(displaced_live.parent)
-            restore_errors.append(
-                f"manifest rollback cleanup failed at {dest_manifest_path} ({cleanup_exc})"
-            )
-            return False
-        if not _path_is_absent(displaced_live):
-            if displaced_live not in preserved_paths:
-                preserved_paths.append(displaced_live)
-            with contextlib.suppress(OSError):
-                fsync_dir(displaced_live.parent)
-            restore_errors.append(
-                f"manifest rollback cleanup incomplete: isolated entry remains at {displaced_live}"
-            )
-            return False
-        if displaced_live in preserved_paths:
-            preserved_paths.remove(displaced_live)
-        return True
-
-    def _rollback_manifest(
-        self,
-        *,
-        dest_manifest_path: Path,
-        had_existing_manifest: bool,
-        orig_manifest_id: tuple[int, int] | None,
-        orig_manifest_meta: tuple[int, int, int] | None,
-        orig_manifest_is_regular: bool,
-        manifest_backup_path: Path | None,
-        backup_manifest_id: tuple[int, int] | None,
-        staged_manifest_id: tuple[int, int] | None,
-        stage_dir: Path,
-        preserved_paths: list[Path],
-        restore_errors: list[str],
-    ) -> bool:
-        if had_existing_manifest:
-            dest_st, dest_stat_err = _probe_path_stat(dest_manifest_path)
-            if dest_stat_err is not None:
-                backup_suffix = ""
-                if manifest_backup_path is not None and not _path_is_absent(manifest_backup_path):
-                    if manifest_backup_path not in preserved_paths:
-                        preserved_paths.append(manifest_backup_path)
-                    backup_suffix = f"; preserved backup at {manifest_backup_path}"
-                restore_errors.append(
-                    f"manifest rollback identity check failed at {dest_manifest_path} "
-                    f"({dest_stat_err}){backup_suffix}"
-                )
-                return False
-
-            dest_exists = dest_st is not None
-            cur_reg_id = (
-                (int(dest_st.st_dev), int(dest_st.st_ino))
-                if dest_st is not None and stat.S_ISREG(dest_st.st_mode)
-                else None
-            )
-            cur_is_symlink = dest_st is not None and stat.S_ISLNK(dest_st.st_mode)
-            cur_path_id = (
-                (int(dest_st.st_dev), int(dest_st.st_ino)) if dest_st is not None else None
-            )
-            cur_meta = (
-                (int(dest_st.st_size), int(dest_st.st_mtime_ns), int(dest_st.st_ctime_ns))
-                if dest_st is not None
-                else None
-            )
-            matches_orig = (
-                orig_manifest_id is not None
-                and (orig_manifest_meta is None or cur_meta == orig_manifest_meta)
-                and (
-                    cur_reg_id == orig_manifest_id
-                    if orig_manifest_is_regular
-                    else (cur_is_symlink and cur_path_id == orig_manifest_id)
-                )
-            )
-            if matches_orig:
-                return True
-            if manifest_backup_path is not None:
-                backup_st, backup_stat_err = _probe_path_stat(manifest_backup_path)
-                if backup_stat_err is not None:
-                    if manifest_backup_path not in preserved_paths:
-                        preserved_paths.append(manifest_backup_path)
-                    restore_errors.append(
-                        f"manifest backup inspection failed at {manifest_backup_path} "
-                        f"({backup_stat_err}); preserved backup at {manifest_backup_path}"
-                    )
-                    return False
-                if backup_st is not None:
-                    matches_staged = (
-                        staged_manifest_id is not None and cur_reg_id == staged_manifest_id
-                    )
-                    if dest_exists and not (matches_staged or matches_orig):
-                        if manifest_backup_path not in preserved_paths:
-                            preserved_paths.append(manifest_backup_path)
-                        restore_errors.append(
-                            f"manifest rollback conflict: unrelated entry at {dest_manifest_path} "
-                            f"left untouched; preserved backup at {manifest_backup_path}"
-                        )
-                        return False
-
-                    # Atomically isolate dest_manifest_path into stage_dir before restoring
-                    # backup so a concurrent replacement in the check-then-replace window
-                    # is never clobbered.
-                    displaced_live = stage_dir / "displaced-manifest.json"
-                    live_was_isolated = False
-                    displaced_matches_staged = False
-                    displaced_cleanup_ok = True
-                    if displaced_live not in preserved_paths:
-                        preserved_paths.append(displaced_live)
-                    try:
-                        os.rename(dest_manifest_path, displaced_live)
-                        live_was_isolated = True
-                    except FileNotFoundError:
-                        if displaced_live in preserved_paths and _path_is_absent(displaced_live):
-                            preserved_paths.remove(displaced_live)
-                        live_was_isolated = False
-                    except OSError as isolate_exc:
-                        if displaced_live in preserved_paths and _path_is_absent(displaced_live):
-                            preserved_paths.remove(displaced_live)
-                        if (
-                            not _path_is_absent(manifest_backup_path)
-                            and manifest_backup_path not in preserved_paths
-                        ):
-                            preserved_paths.append(manifest_backup_path)
-                        restore_errors.append(
-                            f"manifest rollback could not isolate live path {dest_manifest_path} "
-                            f"({isolate_exc}); preserved backup at {manifest_backup_path}"
-                        )
-                        return False
-
-                    if live_was_isolated:
-                        (
-                            displaced_matches_staged,
-                            displaced_matches_orig,
-                            displaced_stat_err,
-                        ) = self._inspect_displaced_manifest_entry(
-                            displaced_live,
-                            staged_manifest_id=staged_manifest_id,
-                            orig_manifest_id=orig_manifest_id,
-                            orig_manifest_meta=orig_manifest_meta,
-                            orig_manifest_is_regular=orig_manifest_is_regular,
-                        )
-                        if not (displaced_matches_staged or displaced_matches_orig):
-                            self._handle_unrelated_isolated_manifest(
-                                displaced_live=displaced_live,
-                                dest_manifest_path=dest_manifest_path,
-                                stage_dir=stage_dir,
-                                manifest_backup_path=manifest_backup_path,
-                                displaced_stat_err=displaced_stat_err,
-                                preserved_paths=preserved_paths,
-                                restore_errors=restore_errors,
-                            )
-                            return False
-                        if displaced_matches_staged:
-                            displaced_cleanup_ok = self._cleanup_isolated_manifest(
-                                displaced_live,
-                                dest_manifest_path=dest_manifest_path,
-                                preserved_paths=preserved_paths,
-                                restore_errors=restore_errors,
-                            )
-
-                    try:
-                        noreplace_restore = _try_rename_noreplace(
-                            manifest_backup_path, dest_manifest_path
-                        )
-                        if noreplace_restore is False:
-                            if (
-                                not _path_is_absent(manifest_backup_path)
-                                and manifest_backup_path not in preserved_paths
-                            ):
-                                preserved_paths.append(manifest_backup_path)
-                            if (
-                                live_was_isolated
-                                and not _path_is_absent(displaced_live)
-                                and displaced_live not in preserved_paths
-                            ):
-                                preserved_paths.append(displaced_live)
-                            restore_errors.append(
-                                f"manifest rollback conflict: concurrent entry appeared at "
-                                f"{dest_manifest_path} before restore; "
-                                f"preserved backup at {manifest_backup_path}"
-                            )
-                            return False
-                        if noreplace_restore is None:
-                            if (
-                                not _path_is_absent(manifest_backup_path)
-                                and manifest_backup_path not in preserved_paths
-                            ):
-                                preserved_paths.append(manifest_backup_path)
-                            if (
-                                live_was_isolated
-                                and not _path_is_absent(displaced_live)
-                                and displaced_live not in preserved_paths
-                            ):
-                                preserved_paths.append(displaced_live)
-                            with contextlib.suppress(OSError):
-                                fsync_dir(manifest_backup_path.parent)
-                                if manifest_backup_path.parent != stage_dir:
-                                    fsync_dir(stage_dir)
-                            restore_errors.append(
-                                f"manifest rollback aborted: atomic no-clobber restoration "
-                                f"(RENAME_NOREPLACE) is unavailable for {dest_manifest_path}; "
-                                f"preserved backup at {manifest_backup_path}"
-                            )
-                            return False
-                        fsync_dir(self.manifests_dir)
-                    except OSError as restore_exc:
-                        if (
-                            not _path_is_absent(manifest_backup_path)
-                            and manifest_backup_path not in preserved_paths
-                        ):
-                            preserved_paths.append(manifest_backup_path)
-                        restore_errors.append(
-                            f"manifest restore failed ({restore_exc}); "
-                            f"preserved backup at {manifest_backup_path}"
-                        )
-                        return False
-                    restored_st, restored_stat_err = _probe_path_stat(dest_manifest_path)
-                    if restored_stat_err is not None:
-                        if (
-                            not _path_is_absent(manifest_backup_path)
-                            and manifest_backup_path not in preserved_paths
-                        ):
-                            preserved_paths.append(manifest_backup_path)
-                        restore_errors.append(
-                            f"manifest restore verification failed at {dest_manifest_path} "
-                            f"({restored_stat_err})"
-                        )
-                        return False
-                    restored = (
-                        backup_manifest_id is not None
-                        and restored_st is not None
-                        and (
-                            manifest_backup_path == stage_dir / "manifest.json"
-                            or (
-                                stat.S_ISREG(restored_st.st_mode)
-                                if orig_manifest_is_regular
-                                else stat.S_ISLNK(restored_st.st_mode)
-                            )
-                        )
-                        and (int(restored_st.st_dev), int(restored_st.st_ino)) == backup_manifest_id
-                    )
-                    if restored:
-                        if live_was_isolated and not displaced_matches_staged:
-                            displaced_cleanup_ok = self._cleanup_isolated_manifest(
-                                displaced_live,
-                                dest_manifest_path=dest_manifest_path,
-                                preserved_paths=preserved_paths,
-                                restore_errors=restore_errors,
-                            )
-                    else:
-                        if (
-                            not _path_is_absent(manifest_backup_path)
-                            and manifest_backup_path not in preserved_paths
-                        ):
-                            preserved_paths.append(manifest_backup_path)
-                        restore_errors.append(
-                            "manifest restore verification failed: destination identity mismatch"
-                        )
-                    return restored and displaced_cleanup_ok
-            if not matches_orig:
-                restore_errors.append("manifest backup missing during rollback")
-            return matches_orig
-
-        # Fresh put: NEVER unlink dest_manifest_path directly on the live path.
-        # Isolate into stage_dir first, verify identity against staged_manifest_id,
-        # and only unlink if it matches — restoring or preserving any unrelated entry.
-        if staged_manifest_id is None:
-            return True
-        cur_manifest_id, stat_err = _probe_regular_file_identity(dest_manifest_path)
-        if stat_err is not None:
-            restore_errors.append(
-                f"manifest rollback identity check failed at {dest_manifest_path} ({stat_err})"
-            )
-            return False
-        if cur_manifest_id != staged_manifest_id:
-            return True
-
-        displaced_live = stage_dir / "displaced-manifest.json"
-        if displaced_live not in preserved_paths:
-            preserved_paths.append(displaced_live)
-        try:
-            os.rename(dest_manifest_path, displaced_live)
-        except FileNotFoundError:
-            if displaced_live in preserved_paths and _path_is_absent(displaced_live):
-                preserved_paths.remove(displaced_live)
-            return True
-        except OSError as cleanup_exc:
-            if displaced_live in preserved_paths and _path_is_absent(displaced_live):
-                preserved_paths.remove(displaced_live)
-            restore_errors.append(
-                f"manifest rollback cleanup failed at {dest_manifest_path} ({cleanup_exc})"
-            )
-            return False
-
-        (
-            displaced_matches_staged,
-            _displaced_matches_orig,
-            displaced_stat_err,
-        ) = self._inspect_displaced_manifest_entry(
-            displaced_live,
-            staged_manifest_id=staged_manifest_id,
-            orig_manifest_id=None,
-            orig_manifest_meta=None,
-            orig_manifest_is_regular=False,
-        )
-        if displaced_matches_staged:
-            if not self._cleanup_isolated_manifest(
-                displaced_live,
-                dest_manifest_path=dest_manifest_path,
-                preserved_paths=preserved_paths,
-                restore_errors=restore_errors,
-            ):
-                return False
-            try:
-                fsync_dir(self.manifests_dir)
-            except OSError as cleanup_exc:
-                restore_errors.append(
-                    f"manifest rollback cleanup failed at {dest_manifest_path} ({cleanup_exc})"
-                )
-                return False
-            return True
-
-        self._handle_unrelated_isolated_manifest(
-            displaced_live=displaced_live,
-            dest_manifest_path=dest_manifest_path,
-            stage_dir=stage_dir,
-            manifest_backup_path=None,
-            displaced_stat_err=displaced_stat_err,
-            preserved_paths=preserved_paths,
-            restore_errors=restore_errors,
-        )
-        return False
-
-    @staticmethod
-    def _inspect_displaced_blob_entry(
-        path: Path,
-        *,
-        staged_blob_id: tuple[int, int] | None,
-        orig_blob_id: tuple[int, int] | None,
-        orig_blob_is_dir: bool,
-    ) -> tuple[bool, bool, OSError | None]:
-        displaced_stat: os.stat_result | None = None
-        displaced_stat_err: OSError | None = None
-        try:
-            displaced_stat = os.lstat(path)
-        except OSError as stat_exc:
-            displaced_stat_err = stat_exc
-
-        displaced_is_dir = displaced_stat is not None and stat.S_ISDIR(displaced_stat.st_mode)
-        displaced_dir_id = (
-            (int(displaced_stat.st_dev), int(displaced_stat.st_ino))
-            if displaced_stat is not None and displaced_is_dir
-            else None
-        )
-        displaced_matches_staged = staged_blob_id is not None and displaced_dir_id == staged_blob_id
-        displaced_matches_orig = orig_blob_id is not None and (
-            displaced_dir_id == orig_blob_id
-            if orig_blob_is_dir
-            else (
-                displaced_stat is not None
-                and not displaced_is_dir
-                and (int(displaced_stat.st_dev), int(displaced_stat.st_ino)) == orig_blob_id
-            )
-        )
-        return displaced_matches_staged, displaced_matches_orig, displaced_stat_err
-
-    def _handle_unrelated_isolated_blob(
-        self,
-        *,
-        displaced_live: Path,
-        dest_blob_dir: Path,
-        stage_dir: Path,
-        active_blob_backup: Path | None,
-        displaced_stat_err: OSError | None,
-        preserved_paths: list[Path],
-        restore_errors: list[str],
-    ) -> None:
-        if not _path_is_absent(displaced_live) and displaced_live not in preserved_paths:
-            preserved_paths.append(displaced_live)
-        if (
-            active_blob_backup is not None
-            and not _path_is_absent(active_blob_backup)
-            and active_blob_backup not in preserved_paths
-        ):
-            preserved_paths.append(active_blob_backup)
-
-        restored_unrelated = False
-        noreplace_unavailable = False
-        if displaced_stat_err is None:
-            try:
-                noreplace_result = _try_rename_noreplace(displaced_live, dest_blob_dir)
-                if noreplace_result is True:
-                    restored_unrelated = True
-                    with contextlib.suppress(OSError):
-                        fsync_dir(self.blobs_dir)
-                elif noreplace_result is None:
-                    noreplace_unavailable = True
-            except OSError:
-                restored_unrelated = False
-
-        backup_suffix = (
-            f"; preserved backup at {active_blob_backup}" if active_blob_backup is not None else ""
-        )
-        if restored_unrelated:
-            if displaced_live in preserved_paths:
-                preserved_paths.remove(displaced_live)
-            restore_errors.append(
-                f"blob rollback conflict: concurrent replacement at {dest_blob_dir} "
-                f"was isolated and restored to {dest_blob_dir}{backup_suffix}"
-            )
-            return
-
-        with contextlib.suppress(OSError):
-            fsync_dir(stage_dir)
-        backup_and = (
-            f" and backup at {active_blob_backup}" if active_blob_backup is not None else ""
-        )
-        if displaced_stat_err is not None:
-            restore_errors.append(
-                f"blob rollback conflict: could not inspect isolated entry at "
-                f"{displaced_live} ({displaced_stat_err}); preserved at "
-                f"{displaced_live}{backup_and}"
-            )
-        elif noreplace_unavailable:
-            restore_errors.append(
-                f"blob rollback conflict: concurrent replacement at {dest_blob_dir} "
-                f"was isolated into staging and atomic no-clobber restoration "
-                f"(RENAME_NOREPLACE) is unavailable; preserved at "
-                f"{displaced_live}{backup_and}"
-            )
-        else:
-            restore_errors.append(
-                f"blob rollback conflict: concurrent replacement at "
-                f"{dest_blob_dir} was isolated into staging; preserved at "
-                f"{displaced_live}{backup_and}"
-            )
-
-    def _cleanup_isolated_staged_blob(
-        self,
-        displaced_live: Path,
-        *,
-        preserved_paths: list[Path],
-        restore_errors: list[str],
-    ) -> bool:
-        try:
-            _remove_path_strict(displaced_live)
-        except OSError as cleanup_exc:
-            if _path_is_absent(displaced_live):
-                if displaced_live in preserved_paths:
-                    preserved_paths.remove(displaced_live)
-                return True
-            if displaced_live not in preserved_paths:
-                preserved_paths.append(displaced_live)
-            with contextlib.suppress(OSError):
-                fsync_dir(displaced_live.parent)
-            restore_errors.append(
-                f"blob rollback cleanup failed for {displaced_live} ({cleanup_exc})"
-            )
-            return False
-        if not _path_is_absent(displaced_live):
-            if displaced_live not in preserved_paths:
-                preserved_paths.append(displaced_live)
-            with contextlib.suppress(OSError):
-                fsync_dir(displaced_live.parent)
-            restore_errors.append(
-                f"blob rollback cleanup incomplete: isolated entry remains at {displaced_live}"
-            )
-            return False
-        if displaced_live in preserved_paths:
-            preserved_paths.remove(displaced_live)
-        return True
-
-    def _rollback_blob_fallback(
-        self,
-        *,
-        dest_blob_dir: Path,
-        orig_blob_id: tuple[int, int] | None,
-        orig_blob_is_dir: bool,
-        active_blob_backup: Path,
-        staged_blob_id: tuple[int, int] | None,
-        stage_dir: Path,
-        preserved_paths: list[Path],
-        restore_errors: list[str],
-    ) -> bool:
-        # Fallback restore path: NEVER delete dest_blob_dir directly on the live path.
-        # Atomically isolate whatever currently occupies dest_blob_dir into stage_dir
-        # first, then inspect the isolated entry's identity before restoring backup.
-        displaced_live = stage_dir / f"rollback-displaced-{secrets.token_hex(6)}"
-        live_was_isolated = False
-        displaced_matches_orig = False
-        if displaced_live not in preserved_paths:
-            preserved_paths.append(displaced_live)
-        try:
-            os.rename(dest_blob_dir, displaced_live)
-            live_was_isolated = True
-        except FileNotFoundError:
-            if displaced_live in preserved_paths and _path_is_absent(displaced_live):
-                preserved_paths.remove(displaced_live)
-            live_was_isolated = False
-        except OSError as isolate_exc:
-            if displaced_live in preserved_paths and _path_is_absent(displaced_live):
-                preserved_paths.remove(displaced_live)
-            if (
-                not _path_is_absent(active_blob_backup)
-                and active_blob_backup not in preserved_paths
-            ):
-                preserved_paths.append(active_blob_backup)
-            restore_errors.append(
-                f"blob rollback could not isolate live path {dest_blob_dir} "
-                f"({isolate_exc}); preserved backup at {active_blob_backup}"
-            )
-            return False
-
-        restore_source = active_blob_backup
-        displaced_cleanup_ok = True
-        if live_was_isolated:
-            (
-                displaced_matches_staged,
-                displaced_matches_orig,
-                displaced_stat_err,
-            ) = self._inspect_displaced_blob_entry(
-                displaced_live,
-                staged_blob_id=staged_blob_id,
-                orig_blob_id=orig_blob_id,
-                orig_blob_is_dir=orig_blob_is_dir,
-            )
-            if not (displaced_matches_staged or displaced_matches_orig):
-                self._handle_unrelated_isolated_blob(
-                    displaced_live=displaced_live,
-                    dest_blob_dir=dest_blob_dir,
-                    stage_dir=stage_dir,
-                    active_blob_backup=active_blob_backup,
-                    displaced_stat_err=displaced_stat_err,
-                    preserved_paths=preserved_paths,
-                    restore_errors=restore_errors,
-                )
-                return False
-
-            if displaced_matches_staged:
-                displaced_cleanup_ok = self._cleanup_isolated_staged_blob(
-                    displaced_live,
-                    preserved_paths=preserved_paths,
-                    restore_errors=restore_errors,
-                )
-            elif displaced_matches_orig and _path_is_absent(active_blob_backup):
-                restore_source = displaced_live
-            else:
-                if displaced_live in preserved_paths:
-                    preserved_paths.remove(displaced_live)
-
-        try:
-            noreplace_restore = _try_rename_noreplace(restore_source, dest_blob_dir)
-            if noreplace_restore is False:
-                if not _path_is_absent(restore_source) and restore_source not in preserved_paths:
-                    preserved_paths.append(restore_source)
-                if (
-                    live_was_isolated
-                    and not _path_is_absent(displaced_live)
-                    and displaced_live not in preserved_paths
-                ):
-                    preserved_paths.append(displaced_live)
-                restore_errors.append(
-                    f"blob rollback conflict: concurrent entry appeared at {dest_blob_dir} "
-                    f"before restore; preserved backup at {restore_source}"
-                )
-                return False
-            if noreplace_restore is None:
-                if not _path_is_absent(restore_source) and restore_source not in preserved_paths:
-                    preserved_paths.append(restore_source)
-                if (
-                    live_was_isolated
-                    and not _path_is_absent(displaced_live)
-                    and displaced_live not in preserved_paths
-                ):
-                    preserved_paths.append(displaced_live)
-                with contextlib.suppress(OSError):
-                    fsync_dir(restore_source.parent)
-                    if restore_source.parent != stage_dir:
-                        fsync_dir(stage_dir)
-                extra_displaced = (
-                    f" and isolated entry at {displaced_live}"
-                    if (
-                        live_was_isolated
-                        and displaced_live != restore_source
-                        and not _path_is_absent(displaced_live)
-                    )
-                    else ""
-                )
-                restore_errors.append(
-                    f"blob rollback aborted: atomic no-clobber restoration "
-                    f"(RENAME_NOREPLACE) is unavailable for {dest_blob_dir}; "
-                    f"preserved backup at {restore_source}{extra_displaced}"
-                )
-                return False
-            fsync_dir(self.blobs_dir)
-        except OSError as restore_exc:
-            if not _path_is_absent(restore_source) and restore_source not in preserved_paths:
-                preserved_paths.append(restore_source)
-            restore_errors.append(
-                f"blob restore failed ({restore_exc}); preserved backup at {restore_source}"
-            )
-            return False
-
-        restored_st, restored_stat_err = _probe_path_stat(dest_blob_dir)
-        if restored_stat_err is not None:
-            if not _path_is_absent(restore_source) and restore_source not in preserved_paths:
-                preserved_paths.append(restore_source)
-            restore_errors.append(
-                f"blob restore verification failed at {dest_blob_dir} ({restored_stat_err})"
-            )
-            return False
-        restored = (
-            orig_blob_id is not None
-            and restored_st is not None
-            and stat.S_ISDIR(restored_st.st_mode) == orig_blob_is_dir
-            and (int(restored_st.st_dev), int(restored_st.st_ino)) == orig_blob_id
-        )
-        if restored:
-            if restore_source in preserved_paths and _path_is_absent(restore_source):
-                preserved_paths.remove(restore_source)
-        else:
-            if not _path_is_absent(restore_source) and restore_source not in preserved_paths:
-                preserved_paths.append(restore_source)
-            restore_errors.append("blob restore verification failed: destination identity mismatch")
-        return restored and displaced_cleanup_ok
-
-    def _rollback_fresh_blob(
-        self,
-        *,
-        dest_blob_dir: Path,
-        staged_blob_id: tuple[int, int] | None,
-        stage_dir: Path,
-        preserved_paths: list[Path],
-        restore_errors: list[str],
-    ) -> bool:
-        # Fresh put: ONLY remove dest_blob_dir if it is a directory with
-        # the exact (st_dev, st_ino) staged by THIS transaction. Never delete
-        # dest_blob_dir directly on the live path — isolate into stage_dir first.
-        if staged_blob_id is None:
-            return True
-        cur_blob_id, stat_err = _probe_dir_identity(dest_blob_dir)
-        if stat_err is not None:
-            restore_errors.append(
-                f"blob rollback identity check failed at {dest_blob_dir} ({stat_err})"
-            )
-            return False
-        if cur_blob_id != staged_blob_id:
-            return True
-
-        displaced_live = stage_dir / f"rollback-displaced-{secrets.token_hex(6)}"
-        if displaced_live not in preserved_paths:
-            preserved_paths.append(displaced_live)
-        try:
-            os.rename(dest_blob_dir, displaced_live)
-        except FileNotFoundError:
-            if displaced_live in preserved_paths and _path_is_absent(displaced_live):
-                preserved_paths.remove(displaced_live)
-            return True
-        except OSError as cleanup_exc:
-            if displaced_live in preserved_paths and _path_is_absent(displaced_live):
-                preserved_paths.remove(displaced_live)
-            restore_errors.append(
-                f"blob rollback cleanup failed at {dest_blob_dir} ({cleanup_exc})"
-            )
-            return False
-
-        (
-            displaced_matches_staged,
-            _displaced_matches_orig,
-            displaced_stat_err,
-        ) = self._inspect_displaced_blob_entry(
-            displaced_live,
-            staged_blob_id=staged_blob_id,
-            orig_blob_id=None,
-            orig_blob_is_dir=False,
-        )
-        if displaced_matches_staged:
-            if not self._cleanup_isolated_staged_blob(
-                displaced_live,
-                preserved_paths=preserved_paths,
-                restore_errors=restore_errors,
-            ):
-                return False
-            try:
-                fsync_dir(self.blobs_dir)
-            except OSError as cleanup_exc:
-                restore_errors.append(f"blob rollback fsync failed ({cleanup_exc})")
-                return False
-            return True
-
-        self._handle_unrelated_isolated_blob(
-            displaced_live=displaced_live,
-            dest_blob_dir=dest_blob_dir,
-            stage_dir=stage_dir,
-            active_blob_backup=None,
-            displaced_stat_err=displaced_stat_err,
-            preserved_paths=preserved_paths,
-            restore_errors=restore_errors,
-        )
-        return False
-
-    def _rollback_blob(
-        self,
-        *,
-        dest_blob_dir: Path,
-        had_existing_blob: bool,
-        orig_blob_id: tuple[int, int] | None,
-        orig_blob_is_dir: bool,
-        active_blob_backup: Path | None,
-        blob_exchanged: bool,
-        staged_blob_id: tuple[int, int] | None,
-        stage_dir: Path,
-        forward_displaced: bool,
-        preserved_paths: list[Path],
-        restore_errors: list[str],
-    ) -> bool:
-        if not had_existing_blob:
-            return self._rollback_fresh_blob(
-                dest_blob_dir=dest_blob_dir,
-                staged_blob_id=staged_blob_id,
-                stage_dir=stage_dir,
-                preserved_paths=preserved_paths,
-                restore_errors=restore_errors,
-            )
-
-        dest_st, dest_stat_err = _probe_path_stat(dest_blob_dir)
-        if dest_stat_err is not None:
-            backup_suffix = ""
-            if active_blob_backup is not None:
-                if active_blob_backup not in preserved_paths:
-                    preserved_paths.append(active_blob_backup)
-                backup_suffix = f"; preserved backup at {active_blob_backup}"
-            restore_errors.append(
-                f"blob rollback identity check failed at {dest_blob_dir} "
-                f"({dest_stat_err}){backup_suffix}"
-            )
-            return False
-
-        dest_exists = dest_st is not None
-        dest_is_dir = dest_st is not None and stat.S_ISDIR(dest_st.st_mode)
-        cur_dir_id = (
-            (int(dest_st.st_dev), int(dest_st.st_ino))
-            if dest_st is not None and dest_is_dir
-            else None
-        )
-        matches_orig = (
-            orig_blob_id is not None
-            and dest_st is not None
-            and dest_is_dir == orig_blob_is_dir
-            and (int(dest_st.st_dev), int(dest_st.st_ino)) == orig_blob_id
-        )
-        if active_blob_backup is None:
-            if forward_displaced:
-                restore_errors.append(
-                    f"blob rollback skipped: forward replacement at {dest_blob_dir} "
-                    f"displaced an unrelated entry instead of original blob"
-                )
-                return False
-            if not matches_orig:
-                restore_errors.append("blob backup missing during rollback")
-            return matches_orig
-
-        matches_staged = staged_blob_id is not None and cur_dir_id == staged_blob_id
-        if dest_exists and not (matches_staged or matches_orig):
-            if active_blob_backup not in preserved_paths:
-                preserved_paths.append(active_blob_backup)
-            restore_errors.append(
-                f"blob rollback conflict: unrelated entry at {dest_blob_dir} left untouched; "
-                f"preserved backup at {active_blob_backup}"
-            )
-            return False
-
-        exchanged_back = False
-        if (
-            blob_exchanged
-            and dest_exists
-            and (matches_staged or matches_orig)
-            and cur_dir_id is not None
-            and _is_real_dir(active_blob_backup)
-        ):
-            exchanged_back = try_atomic_dir_exchange(active_blob_backup, dest_blob_dir)
-        if exchanged_back:
-            (
-                displaced_matches_staged,
-                displaced_matches_orig,
-                displaced_stat_err,
-            ) = self._inspect_displaced_blob_entry(
-                active_blob_backup,
-                staged_blob_id=staged_blob_id,
-                orig_blob_id=orig_blob_id,
-                orig_blob_is_dir=orig_blob_is_dir,
-            )
-            displaced_conflict = not (displaced_matches_staged or displaced_matches_orig)
-            if displaced_conflict:
-                if active_blob_backup not in preserved_paths:
-                    preserved_paths.append(active_blob_backup)
-                if displaced_stat_err is not None:
-                    restore_errors.append(
-                        f"blob rollback exchange conflict: could not inspect displaced "
-                        f"entry at {active_blob_backup} ({displaced_stat_err}); "
-                        f"preserved staging path at {active_blob_backup}"
-                    )
-                else:
-                    restore_errors.append(
-                        f"blob rollback exchange conflict: concurrent replacement at "
-                        f"{dest_blob_dir} was displaced during exchange; "
-                        f"preserved at {active_blob_backup}"
-                    )
-
-            try:
-                fsync_dir(self.blobs_dir)
-                if displaced_conflict:
-                    fsync_dir(active_blob_backup.parent)
-            except OSError as restore_exc:
-                restore_errors.append(f"blob restore fsync failed ({restore_exc})")
-                return False
-
-            restored_st, restored_stat_err = _probe_path_stat(dest_blob_dir)
-            if restored_stat_err is not None:
-                restore_errors.append(
-                    f"blob restore verification failed at {dest_blob_dir} ({restored_stat_err})"
-                )
-                return False
-            restored = (
-                orig_blob_id is not None
-                and restored_st is not None
-                and stat.S_ISDIR(restored_st.st_mode) == orig_blob_is_dir
-                and (int(restored_st.st_dev), int(restored_st.st_ino)) == orig_blob_id
-            )
-            if not restored:
-                restore_errors.append(
-                    "blob restore verification failed: destination identity mismatch"
-                )
-            return restored and not displaced_conflict
-
-        return self._rollback_blob_fallback(
-            dest_blob_dir=dest_blob_dir,
-            orig_blob_id=orig_blob_id,
-            orig_blob_is_dir=orig_blob_is_dir,
-            active_blob_backup=active_blob_backup,
-            staged_blob_id=staged_blob_id,
-            stage_dir=stage_dir,
-            preserved_paths=preserved_paths,
-            restore_errors=restore_errors,
-        )
-
     def list_manifests(self) -> list[ArtifactManifest]:
         """List stored manifests, sorted newest-first with deterministic artifact_id tiebreak."""
         self._resolve_contained_dir(self.manifests_dir, label="manifests")
@@ -3236,6 +2033,326 @@ class ArtifactStore:
                 except OSError as exc:
                     raise FabricError(f"Failed to delete artifact blob for {aid}: {exc}") from exc
             return True
+
+
+@dataclass(slots=True)
+class _PublishedEntry:
+    kind: Literal["manifest", "blob"]
+    live: Path
+    staged_id: tuple[int, int] | None
+    original_id: tuple[int, int] | None
+    original_type: Callable[[int], bool]
+    original_meta: tuple[int, int, int] | None = None
+
+    def matches(self, st: os.stat_result | None, *, moved: bool) -> tuple[bool, bool]:
+        if st is None:
+            return False, False
+        identity = (int(st.st_dev), int(st.st_ino))
+        staged_type = stat.S_ISDIR if self.kind == "blob" else stat.S_ISREG
+        staged = identity == self.staged_id and staged_type(st.st_mode)
+        original = identity == self.original_id and self.original_type(st.st_mode)
+        if original and self.original_meta is not None:
+            # A rename changes ctime. Size and mtime must still match after isolation.
+            size, mtime, ctime = self.original_meta
+            original = (st.st_size, st.st_mtime_ns) == (size, mtime) and (
+                moved or st.st_ctime_ns == ctime
+            )
+        return staged, original
+
+    def inspect_displaced(self, path: Path) -> tuple[bool, bool, OSError | None]:
+        try:
+            st = os.lstat(path)
+        except OSError as exc:
+            if self.kind == "manifest" and isinstance(exc, FileNotFoundError):
+                return False, False, None
+            return False, False, exc
+        staged, original = self.matches(st, moved=True)
+        return staged, original, None
+
+
+@dataclass(slots=True)
+class _Rollback:
+    entry: _PublishedEntry
+    stage: Path
+    backup: Path | None
+    backup_id: tuple[int, int] | None
+    preserved: list[Path]
+    errors: list[str]
+
+    def _keep(self, path: Path) -> None:
+        if path not in self.preserved:
+            self.preserved.append(path)
+
+    def _keep_existing(self, path: Path) -> None:
+        if not _path_is_absent(path):
+            self._keep(path)
+
+    def _forget(self, path: Path) -> None:
+        if path in self.preserved:
+            self.preserved.remove(path)
+
+    def _forget_missing(self, path: Path) -> None:
+        if path in self.preserved and _path_is_absent(path):
+            self.preserved.remove(path)
+
+    def run(self, *, exchanged: bool = False, forward_displaced: bool = False) -> bool:
+        entry = self.entry
+        kind, live, backup = entry.kind, entry.live, self.backup
+        if entry.original_id is None and entry.staged_id is None:
+            return True
+        st, err = _probe_path_stat(live)
+        if err is not None:
+            suffix = ""
+            if backup is not None and (kind == "blob" or not _path_is_absent(backup)):
+                self._keep(backup)
+                suffix = f"; preserved backup at {backup}"
+            self.errors.append(f"{kind} rollback identity check failed at {live} ({err}){suffix}")
+            return False
+
+        staged, original = entry.matches(st, moved=False)
+        if entry.original_id is None:
+            return not staged or self._isolate_and_restore()
+        if kind == "manifest":
+            if original:
+                return True
+            if backup is not None:
+                backup_st, err = _probe_path_stat(backup)
+                if err is not None:
+                    self._keep(backup)
+                    self.errors.append(
+                        f"manifest backup inspection failed at {backup} ({err}); "
+                        f"preserved backup at {backup}"
+                    )
+                    return False
+                if backup_st is None:
+                    backup = None
+        if backup is None:
+            if forward_displaced:
+                self.errors.append(
+                    f"blob rollback skipped: forward replacement at {live} "
+                    f"displaced an unrelated entry instead of original blob"
+                )
+                return False
+            if not original:
+                self.errors.append(f"{kind} backup missing during rollback")
+            return original
+        if st is not None and not (staged or original):
+            self._keep(backup)
+            self.errors.append(
+                f"{kind} rollback conflict: unrelated entry at {live} left untouched; "
+                f"preserved backup at {backup}"
+            )
+            return False
+        if (
+            exchanged
+            and st is not None
+            and stat.S_ISDIR(st.st_mode)
+            and _is_real_dir(backup)
+            and try_atomic_dir_exchange(backup, live)
+        ):
+            return self._verify_exchange(backup)
+        return self._isolate_and_restore()
+
+    def _verify_exchange(self, backup: Path) -> bool:
+        live = self.entry.live
+        staged, original, err = self.entry.inspect_displaced(backup)
+        conflict = not (staged or original)
+        if conflict:
+            self._keep(backup)
+            if err is not None:
+                self.errors.append(
+                    f"blob rollback exchange conflict: could not inspect displaced "
+                    f"entry at {backup} ({err}); preserved staging path at {backup}"
+                )
+            else:
+                self.errors.append(
+                    f"blob rollback exchange conflict: concurrent replacement at "
+                    f"{live} was displaced during exchange; preserved at {backup}"
+                )
+        try:
+            fsync_dir(live.parent)
+            if conflict:
+                fsync_dir(backup.parent)
+        except OSError as exc:
+            self.errors.append(f"blob restore fsync failed ({exc})")
+            return False
+        return self._verify_restore(None) and not conflict
+
+    def _isolate_and_restore(self) -> bool:
+        kind, live, backup = self.entry.kind, self.entry.live, self.backup
+        isolated = self.stage / (
+            "displaced-manifest.json"
+            if kind == "manifest"
+            else f"rollback-displaced-{secrets.token_hex(6)}"
+        )
+        # Record the path before rename, even if interrupted after the syscall.
+        self._keep(isolated)
+        try:
+            os.rename(live, isolated)
+        except FileNotFoundError:
+            self._forget_missing(isolated)
+            return backup is None or self._restore(backup, None)
+        except OSError as exc:
+            self._forget_missing(isolated)
+            if backup is None:
+                self.errors.append(f"{kind} rollback cleanup failed at {live} ({exc})")
+            else:
+                self._keep_existing(backup)
+                self.errors.append(
+                    f"{kind} rollback could not isolate live path {live} "
+                    f"({exc}); preserved backup at {backup}"
+                )
+            return False
+
+        staged, original, err = self.entry.inspect_displaced(isolated)
+        if not (staged or original):
+            self._handle_conflict(isolated, err)
+            return False
+        if staged:
+            cleaned = self._cleanup(isolated)
+            if backup is not None:
+                return self._restore(backup, isolated) and cleaned
+            if not cleaned:
+                return False
+            try:
+                fsync_dir(live.parent)
+            except OSError as exc:
+                self.errors.append(
+                    f"blob rollback fsync failed ({exc})"
+                    if kind == "blob"
+                    else f"manifest rollback cleanup failed at {live} ({exc})"
+                )
+                return False
+            return True
+
+        # An isolated original manifest is still needed until its copy verifies.
+        if backup is None:
+            return False
+        if kind == "manifest":
+            return self._restore(backup, isolated) and self._cleanup(isolated)
+        if _path_is_absent(backup):
+            return self._restore(isolated, isolated)
+        self._forget(isolated)
+        return self._restore(backup, isolated)
+
+    def _handle_conflict(self, isolated: Path, err: OSError | None) -> None:
+        kind, live, backup = self.entry.kind, self.entry.live, self.backup
+        self._keep_existing(isolated)
+        if backup is not None:
+            self._keep_existing(backup)
+        restored: bool | None = False
+        if err is None:
+            with contextlib.suppress(OSError):
+                restored = _try_rename_noreplace(isolated, live)
+                if restored is True:
+                    fsync_dir(live.parent)
+        prefix = f"{kind} rollback conflict: concurrent replacement at {live} was isolated"
+        if restored is True:
+            self._forget(isolated)
+            suffix = f"; preserved backup at {backup}" if backup is not None else ""
+            self.errors.append(f"{prefix} and restored to {live}{suffix}")
+            return
+
+        with contextlib.suppress(OSError):
+            fsync_dir(self.stage)
+        if err is not None:
+            detail = (
+                f"{kind} rollback conflict: could not inspect isolated entry at {isolated} ({err})"
+            )
+        else:
+            detail = f"{prefix} into staging"
+            if restored is None:
+                detail += " and atomic no-clobber restoration (RENAME_NOREPLACE) is unavailable"
+        suffix = f" and backup at {backup}" if backup is not None else ""
+        self.errors.append(f"{detail}; preserved at {isolated}{suffix}")
+
+    def _cleanup(self, isolated: Path) -> bool:
+        kind = self.entry.kind
+        try:
+            if kind == "manifest":
+                os.unlink(isolated)
+            else:
+                _remove_path_strict(isolated)
+        except OSError as exc:
+            if (kind == "manifest" and isinstance(exc, FileNotFoundError)) or _path_is_absent(
+                isolated
+            ):
+                self._forget(isolated)
+                return True
+            where = f"for {isolated}" if kind == "blob" else f"at {self.entry.live}"
+            message = f"{kind} rollback cleanup failed {where} ({exc})"
+        else:
+            if _path_is_absent(isolated):
+                self._forget(isolated)
+                return True
+            message = f"{kind} rollback cleanup incomplete: isolated entry remains at {isolated}"
+        self._keep(isolated)
+        with contextlib.suppress(OSError):
+            fsync_dir(isolated.parent)
+        self.errors.append(message)
+        return False
+
+    def _restore(self, source: Path, isolated: Path | None) -> bool:
+        kind, live = self.entry.kind, self.entry.live
+        try:
+            result = _try_rename_noreplace(source, live)
+            if result is False or result is None:
+                self._keep_existing(source)
+                if isolated is not None:
+                    self._keep_existing(isolated)
+                if result is False:
+                    self.errors.append(
+                        f"{kind} rollback conflict: concurrent entry appeared at {live} "
+                        f"before restore; preserved backup at {source}"
+                    )
+                else:
+                    with contextlib.suppress(OSError):
+                        fsync_dir(source.parent)
+                        if source.parent != self.stage:
+                            fsync_dir(self.stage)
+                    extra = ""
+                    if (
+                        kind == "blob"
+                        and isolated is not None
+                        and isolated != source
+                        and not _path_is_absent(isolated)
+                    ):
+                        extra = f" and isolated entry at {isolated}"
+                    self.errors.append(
+                        f"{kind} rollback aborted: atomic no-clobber restoration "
+                        f"(RENAME_NOREPLACE) is unavailable for {live}; "
+                        f"preserved backup at {source}{extra}"
+                    )
+                return False
+            fsync_dir(live.parent)
+        except OSError as exc:
+            self._keep_existing(source)
+            self.errors.append(f"{kind} restore failed ({exc}); preserved backup at {source}")
+            return False
+        return self._verify_restore(source)
+
+    def _verify_restore(self, source: Path | None) -> bool:
+        entry = self.entry
+        st, err = _probe_path_stat(entry.live)
+        if (
+            st is not None
+            and self.backup_id is not None
+            and (
+                (entry.kind == "manifest" and source == self.stage / "manifest.json")
+                or entry.original_type(st.st_mode)
+            )
+            and (int(st.st_dev), int(st.st_ino)) == self.backup_id
+        ):
+            if entry.kind == "blob" and source is not None:
+                self._forget_missing(source)
+            return True
+        if source is not None:
+            self._keep_existing(source)
+        detail = (
+            f" at {entry.live} ({err})" if err is not None else ": destination identity mismatch"
+        )
+        self.errors.append(f"{entry.kind} restore verification failed{detail}")
+        return False
 
 
 def inspect_app_bundle_id(bundle_path: Path) -> str | None:

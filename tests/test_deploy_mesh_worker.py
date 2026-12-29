@@ -38,6 +38,7 @@ from simbox.fabric.mesh_protocol import (
     VALID_MESH_OPS,
     MeshJobRequest,
     MeshJobResult,
+    build_step_env,
     decode_and_validate_mesh_png,
 )
 from simbox.fabric.models import (
@@ -1338,59 +1339,38 @@ class TestPairingResumeAndServeLoop:
         assert len(seen_attempts) == 2 and seen_attempts[0] == seen_attempts[1]
         assert list((p_paths.home / "mesh").glob(".pair-attempt-*.json")) == []
 
-    def test_compute_worker_mesh_features_omits_cas_install_for_tart(self, tmp_path: Path) -> None:
-        tart_features = mesh_worker.compute_worker_mesh_features(backend=BackendKind.MAC_TART_VM)
-        assert "cas-install" not in tart_features
-        tart_exec_features = mesh_worker.compute_worker_mesh_features(
-            allow_remote_exec=True,
-            exec_root=tmp_path,
-            backend=BackendKind.MAC_TART_VM,
-        )
-        assert "cas-install" not in tart_exec_features
-        assert "run-step" in tart_exec_features
-
-        for installable in (
-            BackendKind.LINUX_X86SIM,
-            BackendKind.MAC_NATIVE,
-            BackendKind.ANDROID,
-            BackendKind.PHYSICAL_IOS,
-        ):
-            assert "cas-install" in mesh_worker.compute_worker_mesh_features(backend=installable)
-
-    def test_tart_worker_rejects_build_run_step_on_broker_and_worker_and_accepts_oci_boot_preset(
+    def test_worker_rejects_unadvertised_build_run_step_on_broker_and_worker(
         self, tmp_path: Path
     ) -> None:
         from simbox.deploy.mesh import MeshBroker
-        from simbox.fabric.drivers.remote_mesh import RemoteMeshClient, RemoteMeshDriver
         from simbox.fabric.mesh_protocol import MESH_PROTOCOL_VERSION, MeshOperationError
         from simbox.fabric.models import StepKind
 
         exec_root = tmp_path / "exec-root"
         exec_root.mkdir()
-        tart_drv = _FakeDriver(
-            BackendKind.MAC_TART_VM,
-            HardwareProvenance.APPLE_HARDWARE,
-            node_id="tart-mac-1",
+        driver = _FakeDriver(
+            BackendKind.LINUX_KVM_VM,
+            HardwareProvenance.LINUX_KVM,
+            node_id="vm-worker-1",
             supported_steps=(StepKind.BOOT, StepKind.DEV_RUN),
         )
-        tart_manifest = tart_drv.probe_capabilities(node_id="tart-mac-1")
-        assert tart_manifest.supported_steps == (StepKind.BOOT, StepKind.DEV_RUN)
+        manifest = driver.probe_capabilities(node_id="vm-worker-1")
+        assert manifest.supported_steps == (StepKind.BOOT, StepKind.DEV_RUN)
 
-        # 1. Broker rejects BUILD run_step for a Tart node advertising only BOOT + DEV_RUN.
-        broker = MeshBroker(tmp_path / "tart-broker")
+        # 1. Broker rejects BUILD run_step for a node advertising only BOOT + DEV_RUN.
+        broker = MeshBroker(tmp_path / "broker")
         try:
-            issued = broker.issue_join_code(node_id="tart-mac-1")
+            issued = broker.issue_join_code(node_id="vm-worker-1")
             paired = broker.pair(
                 issued["code"],
                 {
                     "protocol_version": MESH_PROTOCOL_VERSION,
-                    "node_id": "tart-mac-1",
-                    "manifest": tart_manifest.to_dict(),
+                    "node_id": "vm-worker-1",
+                    "manifest": manifest.to_dict(),
                     "mesh_features": list(
                         mesh_worker.compute_worker_mesh_features(
                             allow_remote_exec=True,
                             exec_root=exec_root,
-                            backend=BackendKind.MAC_TART_VM,
                         )
                     ),
                 },
@@ -1401,8 +1381,8 @@ class TestPairingResumeAndServeLoop:
                 {
                     "protocol_version": MESH_PROTOCOL_VERSION,
                     "action": "establish",
-                    "session_id": "s-tart-000001",
-                    "manifest": tart_manifest.to_dict(),
+                    "session_id": "s-vmwk-000001",
+                    "manifest": manifest.to_dict(),
                     "mesh_features": ["run-step"],
                 },
             )
@@ -1410,14 +1390,14 @@ class TestPairingResumeAndServeLoop:
             with pytest.raises(MeshOperationError) as exc_info:
                 broker.submit_job(
                     MeshJobRequest(
-                        node_id="tart-mac-1",
+                        node_id="vm-worker-1",
                         op="run_step",
                         params={"step_kind": "build", "command": ["swift", "build"]},
                     ).to_dict()
                 )
             assert exc_info.value.code == "unsupported_step"
 
-            # DEV_RUN remains eligible for an opted-in Tart worker and is leased cleanly.
+            # DEV_RUN remains eligible for an opted-in worker and is leased cleanly.
             dev_result: list[dict[str, Any]] = []
             dev_errors: list[BaseException] = []
 
@@ -1428,9 +1408,9 @@ class TestPairingResumeAndServeLoop:
                     dev_errors.append(exc)
 
             dev_req1 = MeshJobRequest(
-                node_id="tart-mac-1",
+                node_id="vm-worker-1",
                 op="run_step",
-                op_id="op-tartdev00001",
+                op_id="op-vmdev0000001",
                 params={"step_kind": "dev-run", "command": ["swift", "--version"]},
                 timeout_seconds=5.0,
             )
@@ -1441,19 +1421,19 @@ class TestPairingResumeAndServeLoop:
                 {
                     "protocol_version": MESH_PROTOCOL_VERSION,
                     "action": "lease",
-                    "session_id": "s-tart-000001",
+                    "session_id": "s-vmwk-000001",
                     "lease_generation": 1,
-                    "manifest": tart_manifest.to_dict(),
+                    "manifest": manifest.to_dict(),
                     "timeout_seconds": 5.0,
                 },
             )
-            assert leased is not None and leased.get("op_id") == "op-tartdev00001"
+            assert leased is not None and leased.get("op_id") == "op-vmdev0000001"
             broker.poll(
                 key,
                 {
                     "protocol_version": MESH_PROTOCOL_VERSION,
                     "action": "complete",
-                    "session_id": "s-tart-000001",
+                    "session_id": "s-vmwk-000001",
                     "lease_generation": 1,
                     "job_id": leased["job_id"],
                     "op_id": leased["op_id"],
@@ -1483,9 +1463,9 @@ class TestPairingResumeAndServeLoop:
                     dev_errors2.append(exc)
 
             dev_req2 = MeshJobRequest(
-                node_id="tart-mac-1",
+                node_id="vm-worker-1",
                 op="run_step",
-                op_id="op-tartdev00002",
+                op_id="op-vmdev0000002",
                 params={"step_kind": "dev-run", "command": ["swift", "--version"]},
                 timeout_seconds=5.0,
             )
@@ -1497,21 +1477,21 @@ class TestPairingResumeAndServeLoop:
             deadline = _time.monotonic() + 2.0
             while _time.monotonic() < deadline:
                 with broker._cond:
-                    if "op-tartdev00002" in broker._ops:
+                    if "op-vmdev0000002" in broker._ops:
                         break
                 _time.sleep(0.01)
             boot_only_manifest = _FakeDriver(
-                BackendKind.MAC_TART_VM,
-                HardwareProvenance.APPLE_HARDWARE,
-                node_id="tart-mac-1",
+                BackendKind.LINUX_KVM_VM,
+                HardwareProvenance.LINUX_KVM,
+                node_id="vm-worker-1",
                 supported_steps=(StepKind.BOOT,),
-            ).probe_capabilities(node_id="tart-mac-1")
+            ).probe_capabilities(node_id="vm-worker-1")
             revalidated = broker.poll(
                 key,
                 {
                     "protocol_version": MESH_PROTOCOL_VERSION,
                     "action": "lease",
-                    "session_id": "s-tart-000001",
+                    "session_id": "s-vmwk-000001",
                     "lease_generation": 1,
                     "manifest": boot_only_manifest.to_dict(),
                     "wait_seconds": 0.05,
@@ -1522,75 +1502,32 @@ class TestPairingResumeAndServeLoop:
             assert not dev_errors2
             assert dev_result2 and dev_result2[0]["ok"] is False
             assert "does not advertise support for step 'dev-run'" in dev_result2[0]["error"]
-
-            # 2. Mesh boot_device accepts Tart OCI reference presets (matching ensure_device).
-            oci_ref = "ghcr.io/cirruslabs/macos-tahoe-base:latest"
-            boot_req = MeshJobRequest(
-                node_id="tart-mac-1",
-                op="boot_device",
-                params={"device_name": "tahoe-ci", "preset": oci_ref, "dry_run": True},
-            )
-            assert MeshJobRequest.from_dict(boot_req.to_dict()).params["preset"] == oci_ref
-
-            submitted_ops: list[dict[str, Any]] = []
-
-            class _StubClient(RemoteMeshClient):
-                def submit_job(self, req: MeshJobRequest) -> MeshJobResult:
-                    submitted_ops.append(req.to_dict())
-                    return MeshJobResult(
-                        ok=True,
-                        op="boot_device",
-                        outcome="completed",
-                        detail="ok",
-                        data={"action": "boot", "device": "tahoe-ci"},
-                    )
-
-            stub_client = _StubClient("https://console.example.com", "a" * 32)
-            remote_tart = RemoteMeshDriver(
-                stub_client,
-                node_id="tart-mac-1",
-                backend=BackendKind.MAC_TART_VM,
-                provenance=HardwareProvenance.APPLE_HARDWARE,
-            )
-            res = remote_tart.boot_device("tahoe-ci", preset=oci_ref, dry_run=True)
-            assert res.ok is True
-            assert submitted_ops[0]["params"]["preset"] == oci_ref
-
-            # Non-Tart RemoteMeshDriver still rejects OCI slash presets on boot_device.
-            remote_sim = RemoteMeshDriver(
-                stub_client,
-                node_id="mac-sim-1",
-                backend=BackendKind.MAC_NATIVE,
-                provenance=HardwareProvenance.APPLE_HARDWARE,
-            )
-            with pytest.raises(FabricError):
-                remote_sim.boot_device("iphone-18", preset=oci_ref, dry_run=True)
         finally:
             broker.close()
 
-        # 3. Worker-side defense-in-depth rejects BUILD on Tart worker (both explicit and probed).
+        # 2. Worker-side defense-in-depth rejects BUILD too (both explicit and probed).
         build_req = MeshJobRequest(
-            node_id="tart-mac-1",
+            node_id="vm-worker-1",
             op="run_step",
             params={"step_kind": "build", "command": ["swift", "build"]},
         )
         res_explicit = execute_mesh_job(
-            tart_drv,
+            driver,
             build_req,
             work_dir=tmp_path / "work",
-            node_id="tart-mac-1",
+            node_id="vm-worker-1",
             allow_remote_exec=True,
             exec_root=exec_root,
-            supported_steps=tart_manifest.supported_steps,
+            supported_steps=manifest.supported_steps,
         )
         assert res_explicit.ok is False
         assert "does not support step 'build'" in (res_explicit.error or res_explicit.detail)
 
         res_probed = execute_mesh_job(
-            tart_drv,
+            driver,
             build_req,
             work_dir=tmp_path / "work",
-            node_id="tart-mac-1",
+            node_id="vm-worker-1",
             allow_remote_exec=True,
             exec_root=exec_root,
         )
@@ -1647,9 +1584,44 @@ def test_step_dispatchers_preserve_build_commands_and_scrub_worker_env(
         "GRADLE_HOME",
     ):
         monkeypatch.setenv(name, "/tmp/worker-only")
-        assert name not in mesh_worker._build_scrubbed_step_env({})
+        assert name not in build_step_env({}, local=False)
         with pytest.raises(FabricError, match="disallowed"):
-            mesh_worker._build_scrubbed_step_env({name: "override"})
+            build_step_env({name: "override"}, local=False)
+
+
+def test_worker_journal_preserves_pending_work_at_byte_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _make_paths(tmp_path)
+    origin = "https://console.example.org"
+    with closing(mesh_worker.WorkerOpJournal(paths, origin=origin, node_id="worker")) as journal:
+
+        def start(op_id: str) -> None:
+            journal.record_running(
+                op_id=op_id,
+                job_id=_VALID_JOB_ID,
+                op="list_devices",
+                request_digest="a" * 64,
+                session_id="previous",
+                lease_generation=3,
+            )
+
+        start("op-first-01")
+        limit = journal.journal_path.stat().st_size
+        result = MeshJobResult(ok=True, op="list_devices", data={"name": "📱"})
+        journal.record_finished("op-first-01", result=result, exec_ms=1)
+        journal.mark_acked("op-first-01")
+        before = journal.journal_path.read_bytes()
+        monkeypatch.setattr(mesh_worker, "MAX_OPS_JOURNAL_BYTES", limit - 1)
+        with pytest.raises(FabricError, match="byte cap"):
+            start("op-later-02")
+        assert journal.journal_path.read_bytes() == before
+        monkeypatch.setattr(mesh_worker, "MAX_OPS_JOURNAL_BYTES", limit)
+        start("op-later-02")
+
+    with closing(mesh_worker.WorkerOpJournal(paths, origin=origin, node_id="worker")) as reopened:
+        assert reopened.get("op-first-01") is None
+        assert reopened.get("op-later-02") is not None
 
 
 def test_resume_flushes_completed_inventory_with_offline_backend(

@@ -194,6 +194,12 @@ pin is separate from the hardware receipt and payload pins.
 - Kernel (`LiveHardware`) `5d1e3e8b8a6ff5d20d791cc2b2b2453f2aa14afb294b2819538e2cb4aa9e64c3`
 - Quick Boot payload aggregate `a0168fa945fd80e46d8a41443a288ecf0dfdd00af2157999ad6061f0dd1de080`
 
+## Offstage Mac build
+
+On 28 December 2026, a manually triggered GitHub Actions job on an [Offstage](https://offstage.cloud/oss) Mac built [SimboxProbe](../examples/physical-ios/README.md) from [`c6ad78ec`](https://github.com/anshpay/simbox/commit/c6ad78ec554689f4bf45cbef69f59fcad4abd0ac). The runner used macOS 27.2.1, Xcode 27.2 (27B48) and the iOS 27.2 Simulator SDK.
+
+The job checked that the app contained an executable and that `SimboxRevision` in its built `Info.plist` matched the full Git commit. It used a generic simulator destination. It did not boot a simulator, run the app, compare phone recordings or exercise the `mac-native` driver. Those [acceptance checks](../ROADMAP.md#coming-soon) remain open.
+
 ## Backend Status Overview
 
 The following tables describe the Python execution fabric. Earlier host measurements
@@ -204,7 +210,6 @@ do not qualify the Rust drivers for 0.3.0.
 | `linux-x86sim` | x86Sim, rootless Darling and xtool on x86_64 Linux | Unit tests and [live Linux simulator measurements](benchmarks.md) | `linux-emulated` |
 | `linux-kvm-vm` | reims-vgpu and QEMU KVM/TCG | Unit tests and [live macOS 26 KVM measurements](benchmarks.md) | `linux-kvm` |
 | `mac-native` | macOS with Xcode, simctl and xcodebuild | Implemented and unit-tested with mocks, live Mac sign-off pending | `apple-hardware` |
-| `mac-tart-vm` | Tart on bare-metal Apple Silicon | Implemented and unit-tested with mocks, live Mac sign-off pending | `apple-hardware` |
 | `physical-ios` | Paired iOS device with Mac devicectl or the separate Linux USB controller | Implemented and unit-tested with mocks, live device sign-off pending | `physical-device` |
 | `android` | Android SDK, Emulator and ADB | The Python fabric adapter has mock unit tests and awaits live sign-off. The [Tier 1 Rust driver](#android-lifecycle-and-state) is live-verified on v0.3.0 for emulator lifecycle and state. | `android-host` |
 | `external-interop` | simlock, agent-device, Maestro and xtool | Adapter tests only. Check the installed peer tool separately. | `external-provider` |
@@ -222,14 +227,13 @@ Live measurements cover the specific host and operation tested — they do not g
 | `linux-x86sim` | Apple 27.2 simulators (including iPhone Duo), Vulkan/CPU Metal rendering, Swift/`xtool`, and `XCTest`. Final Kotlin/Native iOS linking needs macOS. | Inventory, create, boot, freeze/thaw, stop, install, launch, screenshot, and all five workflows. No appearance/locale/Dynamic Type sweep controls or TCC permission grants. |
 | `linux-kvm-vm` | Full macOS 26/27 guest; Xcode & `simctl` depend on installed guest OS/runtimes. | VM lifecycle + QMP standby/wake. App/screenshot delegation needs a registered guest SSH bridge (`simbox iphone`). Does not run fabric `build` or `test`. |
 | `mac-native` | Installed Xcode runtimes, `XCTest`, signing, archiving, and Gradle/Kotlin/Native iOS linking. | Inventory, create, boot, shutdown, install, launch, screenshot, and all five workflows (local or outbound worker). No accessibility tree capture. |
-| `mac-tart-vm` | Capabilities depend on the macOS VM image. | VM lifecycle, suspend/resume, and 2-VM SLA limit. Install/launch/screenshot fail closed without an explicit guest SSH session (never falls back to host Mac). |
 | `physical-ios` | Xcode on a paired Mac can provision and test signed builds. | Inventory, readiness, install, and launch (never powers off the phone). No driver screenshot support. |
 | `android` | ADB + Android Emulator with Quick Boot, APK install, activity launch, and PNG capture. | Supports `boot`, `dev-run`, `verify`, and `sweep` (validating APK package ID against `AndroidManifest.xml`). No device `state` capture/restore yet. |
 | `external-interop` | Depends on the installed peer tool. | CLI adapters for `simlock`, `agent-device`, `Maestro`, and `xtool`. No standalone `SimboxDriver` lifecycle. |
 
 ### Cross-backend acceptance & USB iPhone notes
 
-- **SimboxProbe acceptance:** The [SimboxProbe guide](../examples/physical-ios/README.md) checks simulator screenshots, explicit SSH sessions into running KVM/Tart guests, Android APKs, and physical iPhone challenge responses. Missing hosts, incomplete probes, or mocks never count as live sign-off.
+- **SimboxProbe acceptance:** The [SimboxProbe guide](../examples/physical-ios/README.md) checks simulator screenshots, explicit SSH sessions into running KVM guests, Android APKs, and physical iPhone challenge responses. Missing hosts, incomplete probes, or mocks never count as live sign-off.
 - **Linux USB iPhone controller:** The [Linux USB flow](building-apps.md#inspect-an-authorized-iphone-from-linux) inspects existing `usbmuxd` trust without pairing, can request a debugging export from an authorized Mac, and verifies the transferred IPA. It does not capture screenshots, run XCTest, or stream logs.
 - **Flutter.** Stock Linux and Mac simulator builds use debug JIT. Experimental [Dart AOT builds](building-apps.md#compile-dart-ahead-of-time-for-x86sim) (`--release`, `--profile`, `--engine-dir`) require a custom simulator engine and matching snapshot compiler. Live execution remains unverified. Measure performance on a physical iPhone.
 - **[.NET MAUI](building-apps.md#build-and-run-a-net-maui-app).** On Linux, `simbox dev maui` sets up the SDK and builds NativeAOT apps for `iossimulator-arm64`. The test command checks that the app stays running. Run unit tests separately.

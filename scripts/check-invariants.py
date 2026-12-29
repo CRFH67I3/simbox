@@ -29,7 +29,7 @@ crates/simbox-kernel/src/lib.rs suppression fbfa486fa3
 crates/simbox-kernel/tests/stateful.rs suppression 15e08b4aef
 crates/simbox-verify/src/runner.rs sleep 7311f97a08
 crates/simbox-world/src/drivers/android.rs sleep f04b8e25e8
-crates/simbox-world/src/drivers/android.rs suppression acc8eedb6d acc8eedb6d
+crates/simbox-world/src/drivers/android.rs suppression acc8eedb6d
 crates/simbox-world/src/drivers/android/quick_boot_tests.rs sleep d9fb70093b
 crates/simbox-world/src/multi.rs sleep 8db47006cd
 crates/simbox-world/src/world/gates.rs sleep df6ece1136 aaaa63e86f
@@ -40,23 +40,14 @@ crates/simbox-world/tests/drivers_core.rs sleep 8bddf5bf75 401620c440
 crates/simbox-world/tests/multi_participant.rs sleep a279f8fecd 935c41bce8 8a6e07ad8f 069c1fbd62
 crates/simbox-world/tests/qemu_rr.rs sleep 2161ae629b d513220f8c d513220f8c d513220f8c
 src/simbox/_png.py suppression da3e3584bc
-src/simbox/_png.py unused-definition validate_png_file
 src/simbox/cli/iphone.py missing-timeout de681c3c3f
 src/simbox/config.py suppression ade8871bf2
-src/simbox/deploy/onboarding.py suppression 193d9cf143
 src/simbox/deploy/onboarding.py unused-definition refresh_capabilities
 src/simbox/engine/prebuilt.py unused-definition select_linux_x86_64_release
-src/simbox/engine/source_build.py suppression a133d698ef
-src/simbox/engine/source_build.py unused-definition _source_install_lock
 src/simbox/fabric/artifacts.py unused-definition inspect_app_bundle_id
 src/simbox/fabric/darwin_host.py unused-definition probe_darwin_memory_gb
-src/simbox/fabric/drivers/android.py unused-definition _scan_system_images
 src/simbox/fabric/drivers/linux_x86sim.py suppression 0448dbc10c 2520f1f136
-src/simbox/fabric/drivers/mac_tart_vm.py unused-definition _tart_store_key _vm_staging_dir
-src/simbox/fabric/drivers/mac_tart_vm.py unused-definition _read_tart_vm_instance_identity
-src/simbox/fabric/drivers/mac_tart_vm.py unused-definition _terminate_verified_child_pid
 src/simbox/fabric/drivers/physical_ios.py unused-definition parse_devicectl_devices_json
-src/simbox/fabric/interop.py unused-definition is_simlock_cooling_barrier_held _read_lease_file
 src/simbox/fabric/protocol.py unused-definition extract_verified_boot_uuid reconcile_boot_ownership
 src/simbox/fabric/protocol.py unused-definition PairingCapableDriver all_drivers
 src/simbox/fabric/protocol.py unused-definition driver_boot_declares_expected_uuid
@@ -67,22 +58,14 @@ src/simbox/fabric/simtrace.py unused-definition inspect_simtrace
 src/simbox/fabric/sweep.py suppression 62a8591232
 src/simbox/fabric/verify.py suppression dbc606ae91
 src/simbox/fabric/visual_diff.py unused-definition compare_png_files
-src/simbox/fabric/warm_pool_index.py unused-definition inspect_x86sim_freeze_file
 src/simbox/fabric/warm_pool_models.py unused-definition get_slot_by_id
-src/simbox/fabric/warm_pool_persistence.py unused-definition warm_pool_state_path
-src/simbox/fabric/warm_pool_persistence.py unused-definition warm_pool_lock_path
-src/simbox/iphone.py unused-definition _pack_app_bundle_tar
 src/simbox/logging_setup.py suppression 9f8b3c7708
 src/simbox/native/client.py missing-timeout 60693a6c70
-src/simbox/native/client.py suppression 1ac2e002d6
-src/simbox/native/models.py missing-timeout 22966b5a2a
 src/simbox/native/models.py unused-definition read_x86sim_device_udid_from_path
 src/simbox/native/parsers.py unused-definition probe_x86sim_gpus probe_x86sim_runtimes
 src/simbox/qmp.py unused-definition system_powerdown send_text click_at AutoPauseController
-src/simbox/smoke.py suppression e8c7b5ff9f
-src/simbox/smoke.py unused-definition _paeth_predictor
 src/simbox/ssh/client.py unused-definition close_master copy_to_guest copy_from_guest
-src/simbox/turbo/pool.py suppression 0774d94295
+src/simbox/turbo/pool.py suppression c7c38162bf
 src/simbox/turbo/pool.py unused-definition freeze_lock
 src/simbox/vm.py unused-definition set_extra_args
 tests/test_benchmark.py suppression 053934e145 a693fc2bdd d753c3f183
@@ -97,23 +80,18 @@ tests/test_deploy_mesh_server.py sleep 2f67ed2717
 tests/test_deploy_mesh_worker.py sleep 80c1fa8663
 tests/test_deploy_mesh_worker.py suppression 6433d9dcd1
 tests/test_doctor.py suppression a7b81a0289
-tests/test_engine_source_build.py suppression c1daa2c481 e63ddd636b 7647fa4e29 2a71f4547f 1bc966da69
-tests/test_engine_source_build.py suppression 59b24c3ada
+tests/test_engine_source_build.py suppression 7647fa4e29 2a71f4547f
 tests/test_fabric_cas_transfer.py suppression d0fcfb9258 a70d40e059 101d42e423 a004aea32b f8ae7a12b0
 tests/test_fabric_driver_android.py sleep 0f95eb1cd2 3ba808dc4d 644c85cf3e 9ba16f42e3
 tests/test_fabric_driver_android.py suppression d9a430297e db36635a81 d73d6ed23a 615b682bec
 tests/test_fabric_driver_android.py suppression cf574ff702 a126c1fb3e 6e049ec570 86abeceb7c
 tests/test_fabric_driver_contracts.py suppression 7d9a8c93f4 7d9a8c93f4 b2d76ddd19 8c5aec018f
-tests/test_fabric_driver_contracts.py suppression 86481125e5 86481125e5 8f9a3e791a 8f9a3e791a
-tests/test_fabric_driver_contracts.py suppression 8f9a3e791a 8f9a3e791a 8f9a3e791a
+tests/test_fabric_driver_contracts.py suppression 86481125e5 86481125e5
 tests/test_fabric_driver_physical_ios.py suppression 18d3a63ed6 6c1b053352 c22032e5a9
-tests/test_fabric_driver_tart.py sleep 7df44ad5a8 cbc132dad6 db2dd273ed
-tests/test_fabric_driver_tart.py suppression 42edabdb6a b91649497d 5d468b7c81 5024f66f02 47156b3444
-tests/test_fabric_driver_tart.py suppression 7dca02d8ef
 tests/test_fabric_drivers_linux.py suppression 7c171a7401 73b4fad92f cd013657a9 81180c9fb5
 tests/test_fabric_drivers_linux.py suppression 89b31c8f38 cdf7699369 689d2f32a6 fff5976558
-tests/test_fabric_drivers_linux.py suppression a2c5f463ee 82ada4611b 52bafa708a 52bafa708a
-tests/test_fabric_drivers_linux.py suppression b9056163b4 a1a6cf3df4 7655999dc7 baa934fc96
+tests/test_fabric_drivers_linux.py suppression a2c5f463ee
+tests/test_fabric_drivers_linux.py suppression b9056163b4 baa934fc96
 tests/test_fabric_drivers_linux.py suppression b3af07edd6 048ea4783c 4abd1cd4b1 f7a59c1dc2
 tests/test_fabric_drivers_linux.py suppression 16c356bcfe 6cbc9dc6fe
 tests/test_fabric_hardening_track4.py suppression a079ee9c5a 0f881c59eb 8479a17b6f 25e12f7718
@@ -129,7 +107,7 @@ tests/test_fabric_simstate.py suppression 6cca11a6b5 e508d9dba7 d2d8dc7781 e508d
 tests/test_fabric_simstate.py suppression e508d9dba7
 tests/test_fabric_simtrace.py suppression ced7bb48de 4b1ccc6e6a 74a3d8de79 4b70f231a9 3c83fe2f78
 tests/test_fabric_sweep.py sleep 7948e9304d
-tests/test_fabric_sweep.py suppression 3fc881122b d33f08e776 95a7b3a5b6 136774950a 277b25892e
+tests/test_fabric_sweep.py suppression d95d933006 d33f08e776 95a7b3a5b6 136774950a 277b25892e
 tests/test_fabric_sweep.py suppression 573e20c293 a3203b039e c932612501 8c1fdd8ce7 72914ab206
 tests/test_fabric_sweep.py suppression a3203b039e a3203b039e e160d5d2f0 03d13322eb facdd4b208
 tests/test_fabric_sweep.py suppression a3203b039e 09d16e750b d0a06819bc a3203b039e dc5da4f7d7
@@ -143,7 +121,7 @@ tests/test_fabric_warm_pool.py suppression e22afb8104 e88cf9af19
 tests/test_guest_scripts.py sleep 064a2e3f55 064a2e3f55 90bfb052d8 c99e15d91e
 tests/test_iphone_bridge.py sleep dc75043dd4 21ec619cd4 83404bcfa3 cbf0b64ca2 fe9421dcd8 fe9421dcd8
 tests/test_iphone_bridge.py sleep fe9421dcd8 b045dd41cf
-tests/test_iphone_bridge.py suppression 05e9a301f9 21b6a19338 0538670feb cf56e16d28 9ce058d8bb
+tests/test_iphone_bridge.py suppression 05e9a301f9 b0e8c69ebe 0538670feb cf56e16d28 9ce058d8bb
 tests/test_iphone_bridge.py suppression f3cfa94951 7e597e0d0c e13c643f55 b8cecf4755 9380f63008
 tests/test_iphone_bridge.py suppression 5dc8110e40 00bb2715be 96522218d7 3728d68bea aa5e0b2a21
 tests/test_iphone_bridge.py suppression 8078974138 775d835448 0ee5da9779 1924cf80c5 3d6f16f95b

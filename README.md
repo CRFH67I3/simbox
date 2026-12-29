@@ -9,11 +9,22 @@
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-18181b?style=flat)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2952ff?style=flat)](https://github.com/anshpay/simbox/blob/main/LICENSE)
 
+[![Sponsored by IronBee](https://console.ironbee.ai/badges/sponsored-by-ironbee.svg)](https://ironbee.ai/?utm_source=github&utm_medium=badge&utm_campaign=opensource&utm_content=anshpay/simbox)
+[![Offstage granted Simbox $10,000 in CI credits](https://img.shields.io/badge/Offstage-%2410%2C000%20in%20CI%20credits-2454d6?style=flat)](https://offstage.cloud/oss)
+
 </div>
+
+## Project status
+
+| Status | Simbox capabilities |
+| --- | --- |
+| [Currently working](https://github.com/anshpay/simbox/blob/main/ROADMAP.md#currently-working) | [Reproduce a duplicate charge](https://github.com/anshpay/simbox/blob/main/examples/offline-expense/README.md) and verify the fix in SQLite. [Capture and restore app data](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md#android-lifecycle-and-state) on an Android emulator. |
+| [Experimental](https://github.com/anshpay/simbox/blob/main/ROADMAP.md#experimental) | The [parity probe](https://github.com/anshpay/simbox/blob/main/examples/parity-probe/README.md) compared one Android phone with an emulator. iPhone, tilt and walk comparisons are still open. |
+| [Coming soon](https://github.com/anshpay/simbox/blob/main/ROADMAP.md#coming-soon) | Run the same save task with ARTEMIS on Android and XCUITest on iOS Simulator. See what each app stored and replay the first failure. |
 
 ## Give your agent this prompt to set up Simbox
 
-The install commands below target v0.5.0 once its wheels are available on [PyPI](https://pypi.org/project/simbox/).
+The commands below install [Simbox v0.5.0 from PyPI](https://pypi.org/project/simbox/0.5.0/).
 
 Using **Claude Code, Codex, Cursor, Windsurf, Gemini**, or any MCP-capable coding agent? Paste this prompt and let your agent set up Simbox for you:
 
@@ -60,7 +71,7 @@ Use `driver_route` to check eligibility and `driver_devices` to get an exact ide
 `driver_capture`, `driver_restore` and `driver_teardown` act on that device.
 `driver_reconcile` checks recovery after an interruption.
 Android passed live lifecycle and state checks on v0.3.0. Live sign-off is pending for
-`linux-x86sim` and `mac-native`. See [driver limits](docs/PARITY.md).
+`linux-x86sim` and `mac-native`. See [driver limits](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md).
 
 **Register MCP manually**
 
@@ -253,14 +264,14 @@ simbox workflow run verify-pr
 | **Set up a Linux iPhone/iPad/Watch/TV simulator** | [Getting started](https://github.com/anshpay/simbox/blob/main/docs/getting-started.md) |
 | **Build once on a Mac, compare on Linux, and replay** | [Linux + Mac example](https://github.com/anshpay/simbox/blob/main/examples/linux-mac/README.md) (includes a 1-machine fixture test) |
 | **Keep all Apple tools & XCTest on a private company Mac** | [Private iOS QA from Linux](https://github.com/anshpay/simbox/blob/main/docs/building-apps.md#run-private-ios-qa-from-a-linux-controller) |
-| **Check one app revision across all 6 backends** | [Cross-backend acceptance](https://github.com/anshpay/simbox/blob/main/examples/physical-ios/README.md) |
+| **Check one app revision across all 5 backends** | [Cross-backend acceptance](https://github.com/anshpay/simbox/blob/main/examples/physical-ios/README.md) |
 | **See what each OS, simulator, VM, or device supports** | [Backend capabilities](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md) |
 
 **Good to know up front:** Simbox's build routing sends signing, archiving, releasing, Kotlin/Native iOS linking, and Xcode asset compilation only to Apple hardware. The `simbox dev` commands that sign on Linux are separate, experimental and [at your own risk](https://github.com/anshpay/simbox/blob/main/NOTICE.md#before-signing-or-submitting).
 
-The Rust Tier 0 engine and Tier 1 `android` driver are live-verified on v0.3.0. Android verification covers emulator lifecycle and state. Live sign-off remains pending for the Tier 1 Rust drivers `mac-native` and `linux-x86sim`, Tart and physical iPhone.
+The Rust Tier 0 engine and Tier 1 `android` driver are live-verified on v0.3.0. Android verification covers emulator lifecycle and state. Live sign-off remains pending for the Tier 1 Rust drivers `mac-native` and `linux-x86sim`, and for physical iPhone.
 
-Check [Backend capabilities](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md) for current driver limits (for example, `mac-native` lacks accessibility tree capture, `linux-x86sim` lacks appearance/locale/Dynamic Type controls, Tart requires a separate pinned guest session for acceptance, and the Linux USB iPhone controller cannot capture screenshots).
+Check [Backend capabilities](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md) for current driver limits (for example, `mac-native` lacks accessibility tree capture, `linux-x86sim` lacks appearance/locale/Dynamic Type controls, and the Linux USB iPhone controller cannot capture screenshots).
 
 ## Optional Linux simulator setup
 
@@ -451,7 +462,7 @@ Every clip below was captured live at 1080p60 on one `x86_64` Linux laptop (AMD 
 
 ### Deploy with an AI agent
 
-Paste this prompt into your coding agent. It follows [`deploy/AGENT_SETUP.md`](deploy/AGENT_SETUP.md) even without a local checkout:
+Paste this prompt into your coding agent. It follows [`deploy/AGENT_SETUP.md`](https://github.com/anshpay/simbox/blob/main/deploy/AGENT_SETUP.md) even without a local checkout:
 
 ```text
 Set up Simbox for me. Follow the one-click deployment guide at
@@ -463,7 +474,7 @@ works on this host, and show me how to stop any charges.
 
 ### Run simulators from a restricted console
 
-If a cloud host reports `dev-only`, keep its isolation settings and [pair your own Linux worker](deploy/README.md#remote-worker) over outbound HTTPS. The console handles login and relays commands and live frames without opening inbound ports on your worker.
+If a cloud host reports `dev-only`, keep its isolation settings and [pair your own Linux worker](https://github.com/anshpay/simbox/blob/main/deploy/README.md#remote-worker) over outbound HTTPS. The console handles login and relays commands and live frames without opening inbound ports on your worker.
 
 ### Choose a provider
 
@@ -471,13 +482,13 @@ Check provider pricing before confirming — hosted buttons can create billable 
 
 | Provider | What to expect |
 | --- | --- |
-| [Deploy on Railway](https://railway.com/new/template/p0lBDz) | Console + persistent storage verified; simulator boot unverified (see [nonroot trial](deploy/railway/README.md)). Grab `SIMBOX_AUTH_TOKEN` from **Simbox → Variables**. [Details](deploy/README.md#railway). |
+| [Deploy on Railway](https://railway.com/new/template/p0lBDz) | Console + persistent storage verified; simulator boot unverified (see [nonroot trial](https://github.com/anshpay/simbox/blob/main/deploy/railway/README.md)). Grab `SIMBOX_AUTH_TOKEN` from **Simbox → Variables**. [Details](https://github.com/anshpay/simbox/blob/main/deploy/README.md#railway). |
 | [Deploy to Render](https://render.com/deploy?repo=https://github.com/anshpay/simbox) | Paid service + 40 GB disk. Copy `SIMBOX_AUTH_TOKEN` from service environment. |
 | [Deploy to DigitalOcean](https://cloud.digitalocean.com/apps/new?repo=https://github.com/anshpay/simbox/tree/main) | Temporary console only (ephemeral disk). Set `SIMBOX_AUTH_TOKEN` before launch. |
-| [Coolify](deploy/coolify/README.md) | Restricted Compose template with persistent storage. |
-| [Helm](deploy/helm/simbox/README.md) / [Kubernetes](deploy/kubernetes/README.md) | Single-writer console chart with optional outbound workers. |
-| [Docker, Dokploy, or Linux VM](deploy/README.md#self-hosted) | Compose or Ubuntu cloud-init on a host you control. |
-| [Fly.io or RunPod](deploy/README.md#other-providers) | Manual setup — check storage and permissions first. |
+| [Coolify](https://github.com/anshpay/simbox/blob/main/deploy/coolify/README.md) | Restricted Compose template with persistent storage. |
+| [Helm](https://github.com/anshpay/simbox/blob/main/deploy/helm/simbox/README.md) / [Kubernetes](https://github.com/anshpay/simbox/blob/main/deploy/kubernetes/README.md) | Single-writer console chart with optional outbound workers. |
+| [Docker, Dokploy, or Linux VM](https://github.com/anshpay/simbox/blob/main/deploy/README.md#self-hosted) | Compose or Ubuntu cloud-init on a host you control. |
+| [Fly.io or RunPod](https://github.com/anshpay/simbox/blob/main/deploy/README.md#other-providers) | Manual setup — check storage and permissions first. |
 
 Run the web console locally on loopback (explicitly passing `--host 127.0.0.1` so a `$PORT` or `SIMBOX_LISTEN_HOST` environment variable cannot expose it outside localhost):
 
@@ -488,18 +499,22 @@ simbox serve start --host 127.0.0.1 --port 8080 --auto-token
 
 Read the generated sign-in token privately from `$SIMBOX_HOME/deploy-token` (default `~/.local/share/simbox/deploy-token`) in your own terminal — never print it in a shared agent chat. If `SIMBOX_AUTH_TOKEN` is already set in your environment, it takes precedence over `--auto-token`, so the generated token file may be absent or stale.
 
-See [`deploy/README.md`](deploy/README.md) for all providers, environment variables, and the security model.
+See [`deploy/README.md`](https://github.com/anshpay/simbox/blob/main/deploy/README.md) for all providers, environment variables, and the security model.
 
 ## Credits & Built On
 
-Simbox builds on outstanding open-source systems work:
+[Offstage](https://offstage.cloud/oss) granted Simbox **$10,000 in CI credits** for testing on Apple silicon. Our [first Mac build](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md#offstage-mac-build) checked the executable and its embedded Git revision.
+
+[IronBee](https://ironbee.ai/code-review) reviews Simbox pull requests. Through its Open Source Program, IronBee offered Simbox **1,000 credits per month** starting on approval.
+
+Simbox also builds on these open-source projects:
 
 - **[`x86Sim`](https://github.com/x86sim/x86sim)** — ARM64 binary translation, Metal-over-Vulkan runtime, Hub UI, and zero-VM Apple 27.2 simulators powering `linux-x86sim`, `simbox native`, `simbox turbo`, and `simbox dev`.
 - **[`reims-vgpu`](https://github.com/steelbrain/reims-vgpu)** (by `@steelbrain`) — paravirtualized Vulkan Metal GPU, `reims-ctl`, and Ambrosia `vmapple` / QEMU integration powering `linux-kvm-vm` and `simbox vm`.
 - **[`xtool`](https://github.com/xtool-org/xtool)** & **[`omarchy-apple-dev`](https://github.com/joshuaswarren/omarchy-apple-dev)** — cross-platform Swift/Darwin SDK tooling and Linux Apple dev workflows.
 - **[`Darling`](https://www.darlinghq.org/)** & **[`QEMU`](https://www.qemu.org/)** — rootless Darwin userland execution and KVM/TCG virtualization.
 
-See [when to use upstream or peer tools directly](docs/PARITY.md#ecosystem-boundaries--when-to-use-upstream-or-peer-tools-directly).
+See [when to use upstream or peer tools directly](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md#ecosystem-boundaries--when-to-use-upstream-or-peer-tools-directly).
 
 ---
 
