@@ -3392,7 +3392,12 @@ class MaestroRunStepResult:
 
 @dataclass(frozen=True)
 class MaestroRunResult:
-    """Outcome of running or dry-running a Maestro flow through Simbox."""
+    """Outcome of running or dry-running a Maestro flow through Simbox.
+
+    For external runs, ``steps_executed`` counts planned top-level steps even if
+    Maestro fails. Only the overall outcome is available and ``step_results`` is
+    empty. Native runs count entries in ``step_results``. Dry runs report zero.
+    """
 
     ok: bool
     mode: str
@@ -4522,7 +4527,11 @@ def run_maestro_flow(
     target_node_id: str | None = None,
     timeout_seconds: float = 120.0,
 ) -> MaestroRunResult:
-    """Validate and execute a Maestro flow via external ``maestro`` or built-in native runner."""
+    """Validate and execute a Maestro flow via external ``maestro`` or the native runner.
+
+    External Android requires a local Android host with dev-run capability and permission
+    for both test and dev-run. Dry runs check placement without resolving a live serial.
+    """
     maestro_bin = None if prefer_native else shutil.which("maestro")
     mode = "external" if maestro_bin is not None else "native"
     clean_dev = (
@@ -4542,6 +4551,8 @@ def run_maestro_flow(
         else (paths.home / "interop" / "maestro-screenshots")
     )
 
+    clean_platform = validate_fabric_slug(platform, "platform")
+    external_android = maestro_bin is not None and clean_platform == "android"
     router, executor_map, manifests = _interop_candidates(
         paths,
         spec=spec,
@@ -4549,16 +4560,25 @@ def run_maestro_flow(
         remote_client=remote_client,
         registry=registry,
         executors=executors,
-        nodes=nodes,
+        nodes=None if external_android else nodes,
         target_node_id=target_node_id,
     )
-    decision = router.select_node(
-        manifests,
-        RouteRequirements(step=StepKind.TEST, platform=validate_fabric_slug(platform, "platform")),
-    )
-    selected = decision.selected_node
-    if selected is None:
-        raise FabricError("No eligible fabric node found for Maestro flow execution")
+    if external_android:
+        if nodes is not None:
+            # Caller inventory can narrow placement, never grant a missing executor capability.
+            allowed = router.rank_android_maestro_nodes(
+                apply_spec_policies_to_manifests(spec, nodes)
+            )
+            allowed_ids = {node.node_id for node in allowed}
+            manifests = [node for node in manifests if node.node_id in allowed_ids]
+        selected = router.rank_android_maestro_nodes(manifests)[0]
+    else:
+        decision = router.select_node(
+            manifests, RouteRequirements(step=StepKind.TEST, platform=clean_platform)
+        )
+        selected = decision.selected_node
+        if selected is None:
+            raise FabricError("No eligible fabric node found for Maestro flow execution")
     driver = validate_executor_binding(selected, executor_map.get(selected.node_id))
 
     if maestro_bin is not None and bundle_id is not None and effective_bundle != flow.app_id:
@@ -4623,7 +4643,15 @@ def run_maestro_flow(
             proc = run_argv(cmd, timeout=clean_timeout, c_locale=True, error_cls=FabricError)
         count = len(flow.steps)
         external = partial(report, steps_executed=count, step_results=())
-        return _report_command(external, proc, "External maestro flow", f" ({count} steps)")
+        outcome = _report_command(external, proc, "External Maestro flow")
+        steps = "step" if count == 1 else "steps"
+        return replace(
+            outcome,
+            detail=(
+                f"{outcome.detail} {count} top-level {steps} planned. "
+                "Simbox has no per-step results."
+            ),
+        )
 
     step_results: list[MaestroRunStepResult] = []
     for step in flow.steps:
